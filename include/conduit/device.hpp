@@ -1,6 +1,9 @@
 #pragma once
 #include <conduit/types.hpp>
 
+// Perlin and other WebGL clients can require this dedicated index-buffer contract.
+#define CONDUIT_WEBGL_INDEX_BUFFER_ABI 2
+
 #include <functional>
 #include <memory>
 #include <optional>

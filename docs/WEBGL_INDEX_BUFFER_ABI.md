@@ -1,0 +1,3 @@
+# WebGL index-buffer contract
+
+The GLES browser backend requires separate element-array and ordinary data buffers. The public device header advertises `CONDUIT_WEBGL_INDEX_BUFFER_ABI 2` for the previously implemented buffer policy and transfer handling. Perlin's corresponding browser build rejects older GLES headers at compile time and uses a separate index ring. Build both repositories together; replacing only JavaScript is insufficient. The CPU/null backend built and all six CTest tests passed, including the buffer policy test. A live WebGL context could not be initialized in the test environment, so browser rendering and native GPU backends remain unverified.
