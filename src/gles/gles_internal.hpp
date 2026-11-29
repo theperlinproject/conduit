@@ -2,6 +2,7 @@
 #include <conduit/device.hpp>
 #include "common/counters.hpp"
 #include "common/handle_pool.hpp"
+#include "common/snapshot_pool.hpp"
 #include "common/util.hpp"
 #include "gles/gles_gl.hpp"
 #include "gles/gles_platform.hpp"
@@ -598,6 +599,7 @@ namespace conduit::gles {
         void forget_programs(pipeline_layout_handle layout);
 
         gl_thread thread_;
+        conduit::detail::snapshot_pool upload_snapshots_;
         std::unique_ptr<gl_context> context_;
         gl_api gl_;
         gl_features features_;
@@ -650,6 +652,8 @@ namespace conduit::gles {
         // replayed streams come back here with their capacity, so a list does not regrow its stream every frame
         std::mutex stream_pool_mutex_;
         std::vector<std::vector<uint8_t>> stream_pool_;
+        size_t stream_pool_bytes_ = 0;
+        static constexpr size_t stream_pool_budget_ = 64u << 20;
 
     public:
         std::vector<uint8_t> take_stream() {
@@ -658,12 +662,14 @@ namespace conduit::gles {
                 return {};
             std::vector<uint8_t> out = std::move(stream_pool_.back());
             stream_pool_.pop_back();
+            stream_pool_bytes_ -= out.capacity();
             return out;
         }
         void recycle_streams(std::vector<std::vector<uint8_t>>& streams) {
             std::lock_guard lock(stream_pool_mutex_);
             for (auto& s : streams)
-                if (stream_pool_.size() < 32) {
+                if (stream_pool_.size() < 32 && s.capacity() <= stream_pool_budget_ - stream_pool_bytes_) {
+                    stream_pool_bytes_ += s.capacity();
                     s.clear();
                     stream_pool_.push_back(std::move(s));
                 }

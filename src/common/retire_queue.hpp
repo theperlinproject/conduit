@@ -20,6 +20,7 @@ namespace conduit {
             if (items_.empty() || items_.back().serials != submitted)
                 append_batch(submitted);
             items_.back().releases.push_back(std::move(release));
+            scan_valid_ = false;
             pending_++;
         }
 
@@ -37,12 +38,20 @@ namespace conduit {
             // once for the whole frame, and exchange buffers with a completed batch instead of copying callbacks.
             append_batch(submitted);
             items_.back().releases.swap(open_);
+            scan_valid_ = false;
         }
 
         void collect(const queue_serials& completed) {
             std::list<batch> running;
             {
                 std::lock_guard lock(mutex_);
+                // begin/end frame polling can observe the same completed fence values.
+                // With no newly sealed or pushed callbacks, an identical poll cannot
+                // release anything else. Cache only this exact vector, not an ordering assumption.
+                if (scan_valid_ && last_completed_ == completed)
+                    return;
+                last_completed_ = completed;
+                scan_valid_ = true;
                 // Do not stop at the first unfinished batch: push() can supply unrelated, nonmonotonic serials
                 // from different queues. A ready batch must never wait behind an unfinished one.
                 for (auto it = items_.begin(); it != items_.end();) {
@@ -65,6 +74,7 @@ namespace conduit {
                 all.splice(all.end(), items_);
                 open.swap(open_);
                 pending_ = 0;
+                scan_valid_ = false;
             }
             invoke(all);
             for (auto& release : open)
@@ -108,10 +118,14 @@ namespace conduit {
             for (auto& b : batches)
                 b.releases.clear();
             std::lock_guard lock(mutex_);
-            // Bound retained scratch storage even for clients that push thousands of distinct fence values.
+            // Bound both the number of spares and the retained bytes after a burst.
             constexpr size_t max_spares = 8;
-            while (!batches.empty() && spare_.size() < max_spares)
-                spare_.splice(spare_.end(), batches, batches.begin());
+            constexpr size_t max_capacity = (2u << 20) / sizeof(std::function<void()>);
+            for (auto it = batches.begin(); it != batches.end() && spare_.size() < max_spares;) {
+                auto current = it++;
+                if (current->releases.capacity() <= max_capacity)
+                    spare_.splice(spare_.end(), batches, current);
+            }
             // Any excess empty batches are destroyed by the caller after this lock is released.
         }
 
@@ -126,5 +140,7 @@ namespace conduit {
         std::list<batch> items_, spare_;
         std::vector<std::function<void()>> open_;
         size_t pending_ = 0;
+        queue_serials last_completed_{};
+        bool scan_valid_ = false;
     };
 }

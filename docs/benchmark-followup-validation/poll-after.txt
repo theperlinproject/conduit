@@ -1,0 +1,1 @@
+12000 outstanding batches, 5000 unchanged polls, median 0.0339 ms (5 trials), all 12002 callbacks released exactly once

@@ -1,4 +1,5 @@
 #include "gles/gles_internal.hpp"
+#include "gles/webgl_buffer_policy.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -408,6 +409,12 @@ namespace conduit::gles {
     // ---------------------------------------------------------------- resources
 
     buffer_handle device::create_buffer(const buffer_desc& desc) {
+#ifdef __EMSCRIPTEN__
+        if (!valid_webgl_buffer_usage(desc.usage)) {
+            report_error("CreateBuffer: WebGL requires separate index and vertex/uniform/storage buffers");
+            return {};
+        }
+#endif
         buffer b;
         b.desc = desc;
         b.name = desc.name ? desc.name : "";
@@ -428,13 +435,26 @@ namespace conduit::gles {
             const bool stream = desc.memory == memory_class::upload || desc.memory == memory_class::gpu_mappable;
             const bool ok = thread_.call([&] {
                 gl_.glGenBuffers(1, &b.gl);
-                gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, b.gl);
-                gl_.glBufferData(GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(size), nullptr,
+                GLenum target = GL_COPY_WRITE_BUFFER;
+#ifdef __EMSCRIPTEN__
+                // WebGL permanently classifies a buffer at its first bind, including COPY_WRITE.
+                // Copy targets can subsequently transfer index data without disturbing VAO state.
+                if (element_array(desc.usage)) {
+                    target = GL_ELEMENT_ARRAY_BUFFER;
+                    gl_.glBindVertexArray(vao_);
+                    cache_.element_buffer = b.gl;
+                }
+#endif
+                gl_.glBindBuffer(target, b.gl);
+                gl_.glBufferData(target, static_cast<GLsizeiptr>(size), nullptr,
                                  stream ? GL_STREAM_DRAW : GL_DYNAMIC_DRAW);
                 return gl_.glGetError() == GL_NO_ERROR;
             });
             if (!ok) {
-                thread_.post([this, id = b.gl] { gl_.glDeleteBuffers(1, &id); });
+                thread_.post([this, id = b.gl] {
+                    forget_buffer(id);
+                    gl_.glDeleteBuffers(1, &id);
+                });
                 report_error("CreateBuffer: the driver could not allocate " + std::to_string(size) + " bytes");
                 return {};
             }
@@ -777,8 +797,16 @@ namespace conduit::gles {
         const uint64_t hi = std::min(align_up(offset + (size ? size : b->size - lo), 4), b->size);
         if (hi <= lo)
             return;
-        auto copy = std::make_shared<std::vector<uint8_t>>(b->shadow.begin() + static_cast<ptrdiff_t>(lo),
-                                                           b->shadow.begin() + static_cast<ptrdiff_t>(hi));
+#ifdef __EMSCRIPTEN__
+        // WebGL's command thread executes inline, so bufferSubData consumes the shadow
+        // before this call returns. Native GLES must keep its deferred snapshot.
+        b->flushed = true;
+        gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, b->gl);
+        gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(lo), static_cast<GLsizeiptr>(hi - lo),
+                            b->shadow.data() + lo);
+        return;
+#endif
+        auto copy = upload_snapshots_.copy(b->shadow.data() + lo, static_cast<size_t>(hi - lo));
         thread_.post([this, handle, lo, copy] {
             buffer* target = buffers_.get(handle);
             if (!target)

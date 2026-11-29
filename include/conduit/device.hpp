@@ -142,6 +142,9 @@ namespace conduit {
         bool allow_async_compute = true;
         bool async_pipelines = false;
         vendor_hooks hooks;
+        // Zero selects a host-aware default. Positive values explicitly bound
+        // the number of simultaneous graphics pipeline compiles.
+        uint32_t pipeline_threads = 0;
     };
 
     struct work_graph_desc {

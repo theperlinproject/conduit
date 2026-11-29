@@ -1,0 +1,18 @@
+Internal ctest changing into directory: /mnt/data/fps-work/conduit-build
+Test project /mnt/data/fps-work/conduit-build
+    Start 1: null_selftest
+1/6 Test #1: null_selftest ....................   Passed    0.00 sec
+    Start 2: webgl_buffer_policy_test
+2/6 Test #2: webgl_buffer_policy_test .........   Passed    0.00 sec
+    Start 3: memory_scratch_test
+3/6 Test #3: memory_scratch_test ..............   Passed    0.02 sec
+    Start 4: common_cpu_selftest
+4/6 Test #4: common_cpu_selftest ..............   Passed    0.04 sec
+    Start 5: render_profile_test
+5/6 Test #5: render_profile_test ..............   Passed    0.00 sec
+    Start 6: vendor_test
+6/6 Test #6: vendor_test ......................   Passed    0.00 sec
+
+100% tests passed, 0 tests failed out of 6
+
+Total Test time (real) =   0.07 sec

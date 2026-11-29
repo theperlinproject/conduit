@@ -1,4 +1,6 @@
 #include "metal/metal_internal.hpp"
+#include "common/performance_policy.hpp"
+#include <conduit/render_profile.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -55,9 +57,16 @@ namespace conduit::metal {
         caps_.adapter = info;
         options_.frames_in_flight = std::clamp(options_.frames_in_flight, 1u, 4u);
         if (options_.async_pipelines) {
+            const auto host = conduit::query_system();
+            const uint32_t workers = conduit::detail::pipeline_worker_count(host.logical_cores,
+                host.performance_cores, host.mobile() || (host.memory_bytes && host.memory_bytes <= (4ull << 30)),
+                options_.pipeline_threads);
+            // Low-core/low-memory devices serialize expensive Metal compiles.
+            // GCD still schedules the concurrent queue on larger machines.
+            const dispatch_queue_attr_t mode = workers == 1 ? DISPATCH_QUEUE_SERIAL : DISPATCH_QUEUE_CONCURRENT;
             compile_queue_ = dispatch_queue_create(
                 "conduit.metal.pipelines",
-                dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0));
+                dispatch_queue_attr_make_with_qos_class(mode, QOS_CLASS_UTILITY, 0));
             compile_group_ = dispatch_group_create();
         }
     }

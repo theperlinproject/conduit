@@ -1,0 +1,43 @@
+<!doctype html><meta charset="utf-8"><title>Conduit WebGL2 buffer regression</title>
+<canvas width="64" height="64"></canvas><pre id="result">RUNNING</pre>
+<script>
+(function(){
+const report = document.querySelector('#result');
+let checks=0; const assert=(v,m)=>{++checks;if(!v)throw Error(m);};
+try {
+const gl = document.querySelector('canvas').getContext('webgl2',{antialias:false, preserveDrawingBuffer:true});
+assert(!!gl,'WebGL2 unavailable');
+const vao=gl.createVertexArray(); gl.bindVertexArray(vao);
+const old=gl.createBuffer(); gl.bindBuffer(gl.COPY_WRITE_BUFFER,old); gl.bufferData(gl.COPY_WRITE_BUFFER,16,gl.DYNAMIC_DRAW);
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,old);
+assert(gl.getError()===gl.INVALID_OPERATION,'old sequence must reproduce reported error');
+gl.deleteBuffer(old);
+const noError=(m)=>assert(gl.getError()===gl.NO_ERROR,m);
+function indexBuffer(n) {const b=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,b);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,n,gl.DYNAMIC_DRAW);noError('index first bind');return b;}
+function dataBuffer(a) {const b=gl.createBuffer();gl.bindBuffer(gl.COPY_WRITE_BUFFER,b);gl.bufferData(gl.COPY_WRITE_BUFFER,a,gl.DYNAMIC_DRAW);noError('ordinary first bind');return b;}
+const ix=indexBuffer(24), ix2=indexBuffer(24), data=dataBuffer(new Float32Array([-1,-1,3,-1,-1,3]));
+const indices=new Uint32Array([0,1,2,0,1,2]);
+gl.bindBuffer(gl.COPY_WRITE_BUFFER,ix);gl.bufferSubData(gl.COPY_WRITE_BUFFER,0,indices);noError('mapped CPU upload into index');
+gl.bindBuffer(gl.COPY_READ_BUFFER,ix);gl.bindBuffer(gl.COPY_WRITE_BUFFER,ix2);gl.copyBufferSubData(gl.COPY_READ_BUFFER,gl.COPY_WRITE_BUFFER,0,0,24);noError('index-to-index GPU copy');
+gl.bindBuffer(gl.COPY_READ_BUFFER,data);gl.bindBuffer(gl.COPY_WRITE_BUFFER,ix2);gl.copyBufferSubData(gl.COPY_READ_BUFFER,gl.COPY_WRITE_BUFFER,0,0,24);assert(gl.getError()===gl.INVALID_OPERATION,'GPU cross-class copy must fail');
+// Explicit readback + upload allows cross-class data without issuing invalid copyBufferSubData.
+const other=dataBuffer(new Uint32Array([0,1,2,0,1,2]));const temp=new Uint8Array(40);
+gl.bindBuffer(gl.COPY_READ_BUFFER,other);gl.getBufferSubData(gl.COPY_READ_BUFFER,0,temp,8,24);noError('cross-class readback');
+gl.bindBuffer(gl.COPY_WRITE_BUFFER,ix2);gl.bufferSubData(gl.COPY_WRITE_BUFFER,0,temp,8,24);noError('cross-class upload');
+const read=new Uint32Array(6);gl.bindBuffer(gl.COPY_READ_BUFFER,ix2);gl.getBufferSubData(gl.COPY_READ_BUFFER,0,read);noError('index readback');assert(read.every((n,i)=>n===indices[i]),'index bytes unchanged');
+function shader(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);assert(gl.getShaderParameter(s,gl.COMPILE_STATUS),gl.getShaderInfoLog(s));return s;}
+const p=gl.createProgram();gl.attachShader(p,shader(gl.VERTEX_SHADER,'#version 300 es\nlayout(location=0) in vec2 pos;void main(){gl_Position=vec4(pos,0,1);}'));
+gl.attachShader(p,shader(gl.FRAGMENT_SHADER,'#version 300 es\nprecision highp float;out vec4 c;void main(){c=vec4(0,1,0,1);}'));
+gl.linkProgram(p);assert(gl.getProgramParameter(p,gl.LINK_STATUS),gl.getProgramInfoLog(p));gl.useProgram(p);
+gl.bindBuffer(gl.ARRAY_BUFFER,data);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+const ubo=dataBuffer(256);gl.bindBufferBase(gl.UNIFORM_BUFFER,0,ubo);noError('ordinary buffer as UBO');
+const pixel=new Uint8Array(4);
+for(let frame=0;frame<64;frame++){
+  // New allocations change the EBO binding; drawing always rebinds its requested index stream.
+  const scratch=indexBuffer(16);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,frame&1?ix:ix2);gl.clearColor(1,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);gl.drawElements(gl.TRIANGLES,3,gl.UNSIGNED_INT,0);noError('indexed draw');
+  gl.readPixels(32,32,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);assert(pixel[0]===0&&pixel[1]===255&&pixel[2]===0&&pixel[3]===255,'draw output');gl.deleteBuffer(scratch);
+}
+report.textContent='PASS '+checks+' checks, 64 indexed frames; old error reproduced; corrected path rendered green';
+}catch(e){report.textContent='FAIL '+checks+' checks: '+e.stack;}
+})();
+</script>

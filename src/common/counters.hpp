@@ -23,12 +23,18 @@ namespace conduit {
 
         void add(const list_counters& c) {
             constexpr auto relaxed = std::memory_order_relaxed;
-            draws.fetch_add(c.draws, relaxed);
-            dispatches.fetch_add(c.dispatches, relaxed);
-            indirect.fetch_add(c.indirect, relaxed);
-            barriers.fetch_add(c.barriers, relaxed);
-            pipeline_binds.fetch_add(c.pipeline_binds, relaxed);
-            group_binds.fetch_add(c.group_binds, relaxed);
+            if (c.draws)
+                draws.fetch_add(c.draws, relaxed);
+            if (c.dispatches)
+                dispatches.fetch_add(c.dispatches, relaxed);
+            if (c.indirect)
+                indirect.fetch_add(c.indirect, relaxed);
+            if (c.barriers)
+                barriers.fetch_add(c.barriers, relaxed);
+            if (c.pipeline_binds)
+                pipeline_binds.fetch_add(c.pipeline_binds, relaxed);
+            if (c.group_binds)
+                group_binds.fetch_add(c.group_binds, relaxed);
         }
 
         void count_submit() { submits.fetch_add(1, std::memory_order_relaxed); }

@@ -1,4 +1,6 @@
 #include "d3d12/d3d12_device.hpp"
+#include "common/performance_policy.hpp"
+#include <conduit/render_profile.hpp>
 
 #include "d3d12/d3d12_convert.hpp"
 
@@ -844,8 +846,10 @@ namespace conduit::d3d12 {
     void device::start_compile_threads() {
         if (!options_.async_pipelines || std::getenv("CONDUIT_SYNC_PIPELINES"))
             return;
-        const uint32_t cores = (std::max)(1u, std::thread::hardware_concurrency());
-        const uint32_t workers = (std::min)((std::max)(cores / 2, 1u), 4u);
+        const auto host = conduit::query_system();
+        const uint32_t workers = conduit::detail::pipeline_worker_count(host.logical_cores,
+            host.performance_cores, host.memory_bytes && host.memory_bytes <= (4ull << 30),
+            options_.pipeline_threads);
         for (uint32_t i = 0; i < workers; i++)
             compile_threads_.emplace_back([this] { compile_worker(); });
     }

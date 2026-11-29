@@ -95,6 +95,19 @@ static void test_software_last() {
     CHECK(only.api == api::vulkan && only.tier == tier::minimal);
 }
 
+static void test_hardware_gles_over_software_vulkan() {
+    candidate cpu = make(api::vulkan, 0, "lavapipe", 0, adapter_type::unknown, 0, 8);
+    candidate gles = make(api::gles, 0, "VideoCore VII", 0, adapter_type::integrated, 0, 2);
+    CHECK(choose_profile(machine({cpu, gles}), {}, {}, false, false).api == api::gles);
+    cpu.adapter.name = "GPU";
+    cpu.adapter.driver_name = "SwiftShader";
+    CHECK(choose_profile(machine({cpu, gles}), {}, {}, false, false).api == api::gles);
+    candidate hw = make(api::vulkan, 0, "V3D", 0, adapter_type::integrated, 0, 2);
+    CHECK(choose_profile(machine({hw, gles}), {}, {}, false, false).api == api::vulkan);
+    const auto profile = choose_profile(machine({hw}), {}, {}, false, false);
+    CHECK(profile.device().pipeline_threads == profile.pipeline_threads);
+}
+
 static void test_user_override() {
     candidate vk = make(api::vulkan, 0, "RTX 4080", vendor_id::nvidia, adapter_type::discrete, 16);
     candidate dx = make(api::d3d12, 0, "RTX 4080", vendor_id::nvidia, adapter_type::discrete, 16);
@@ -280,7 +293,7 @@ static void test_host_shapes_threads() {
     candidate vk = make(api::vulkan, 0, "RX 7800", vendor_id::amd, adapter_type::discrete, 16);
     with_caps(vk);
     user_choice u;
-    CHECK(choose_profile(machine({vk}), u, {}, desktop(4, 4)).record_threads == 3);
+    CHECK(choose_profile(machine({vk}), u, {}, desktop(4, 4)).record_threads == 2);
     CHECK(choose_profile(machine({vk}), u, {}, desktop(2, 2)).record_threads == 1);
     // unknown host: no guess
     CHECK(choose_profile(machine({vk}), u, {}, false, false).record_threads == 1);
@@ -446,6 +459,7 @@ int main() {
     test_linux_prefers_vulkan();
     test_integrated_is_capped();
     test_software_last();
+    test_hardware_gles_over_software_vulkan();
     test_user_override();
     test_failure_memory();
     test_nothing_usable();

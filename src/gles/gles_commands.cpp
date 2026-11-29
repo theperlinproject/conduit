@@ -1,10 +1,23 @@
+#include "common/reusable_scratch.hpp"
 #include "gles/gles_internal.hpp"
+#include "gles/webgl_buffer_policy.hpp"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdio>
 #include <limits>
+
+#ifdef __EMSCRIPTEN__
+// WebGL exposes readback via getBufferSubData, not GLES buffer mapping. Only used for explicit
+// readback and otherwise-illegal cross-class GPU copies; normal CPU uploads never take this path.
+EM_JS(void, conduit_webgl_read_buffer, (int offset, int bytes, void* destination), {
+    GLctx.getBufferSubData(0x8F36, offset, HEAPU8, destination >>> 0, bytes);
+});
+#endif
 
 namespace conduit::gles {
     namespace {
@@ -650,6 +663,30 @@ namespace conduit::gles {
                     return;
                 }
                 if (d->gl && s->gl) {
+#ifdef __EMSCRIPTEN__
+                    if (!same_webgl_buffer_type(d->desc.usage, s->desc.usage)) {
+                        // WebGL forbids copyBufferSubData across index/data types. Read back in
+                        // bounded chunks, then upload; ordinary staging copies already use CPU data.
+                        static thread_local detail::reusable_scratch<uint8_t> cross_class_scratch;
+                        constexpr uint64_t block = 1u << 20;
+                        auto temp = cross_class_scratch.acquire(static_cast<size_t>(std::min(size, block)));
+                        gl_.glBindBuffer(GL_COPY_READ_BUFFER, s->gl);
+                        gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, d->gl);
+                        for (uint64_t pos = 0; pos < size; pos += block) {
+                            const auto count = static_cast<int>(std::min(block, size - pos));
+                            conduit_webgl_read_buffer(static_cast<int>(a.src_offset + pos), count, temp.data());
+                            if (gl_.glGetError() != GL_NO_ERROR) {
+                                dev_.report_once("WebGL cross-class buffer readback failed");
+                                return;
+                            }
+                            gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(a.dst_offset + pos),
+                                                count, temp.data());
+                            if (!d->shadow.empty())
+                                std::memcpy(d->shadow.data() + a.dst_offset + pos, temp.data(), count);
+                        }
+                        return;
+                    }
+#endif
                     gl_.glBindBuffer(GL_COPY_READ_BUFFER, s->gl);
                     gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, d->gl);
                     gl_.glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
@@ -658,6 +695,14 @@ namespace conduit::gles {
                     return;
                 }
                 if (!d->gl && !d->shadow.empty() && s->gl) {
+#ifdef __EMSCRIPTEN__
+                    gl_.glBindBuffer(GL_COPY_READ_BUFFER, s->gl);
+                    conduit_webgl_read_buffer(static_cast<int>(a.src_offset), static_cast<int>(size),
+                                               d->shadow.data() + a.dst_offset);
+                    if (gl_.glGetError() != GL_NO_ERROR)
+                        dev_.report_once("WebGL buffer readback failed");
+                    return;
+#endif
                     // gpu to readback memory
                     if (!dev_.features().map_range || !gl_.glMapBufferRange) {
                         dev_.report_once("copying a GPU buffer into a readback buffer needs buffer mapping");
@@ -681,7 +726,9 @@ namespace conduit::gles {
                 const uint64_t size = std::min(a.size ? a.size : b->size, b->size - offset) & ~3ull;
                 if (!size)
                     return;
-                std::vector<uint32_t> words(size / 4, a.value);
+                static thread_local detail::reusable_scratch<uint32_t> fill_scratch;
+                auto words = fill_scratch.acquire(static_cast<size_t>(size / 4));
+                std::fill_n(words.data(), words.size(), a.value);
                 if (b->gl) {
                     gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, b->gl);
                     gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(offset),
@@ -699,7 +746,9 @@ namespace conduit::gles {
                     std::min<uint64_t>(static_cast<uint64_t>(a.count) * 8, b->size - std::min(a.offset, b->size));
                 if (!size)
                     return;
-                std::vector<uint8_t> zeros(size, 0);
+                static thread_local detail::reusable_scratch<uint8_t> zero_scratch;
+                auto zeros = zero_scratch.acquire(static_cast<size_t>(size));
+                std::memset(zeros.data(), 0, zeros.size());
                 if (b->gl) {
                     gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, b->gl);
                     gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(a.offset),
@@ -742,7 +791,8 @@ namespace conduit::gles {
                     const uint32_t rows = row_blocks(t->desc.format, h);
                     const uint64_t needed = static_cast<uint64_t>(pitch) * rows * depth;
                     const uint8_t* source = nullptr;
-                    std::vector<uint8_t> repacked;
+                    static thread_local detail::reusable_scratch<uint8_t> repack_scratch;
+                    detail::reusable_scratch<uint8_t>::lease repacked;
                     bool from_buffer_object = false;
                     if (!b->shadow.empty() && b->desc.memory != memory_class::readback) {
                         if (r.buffer_offset + needed > b->shadow.size() + (pitch - tight)) {
@@ -759,7 +809,7 @@ namespace conduit::gles {
                     // tight rows, byte order fixed up, whenever the data cannot go straight from where it is
                     const bool pitch_ok = fg.compressed ? pitch == tight : (pitch % info.bytes_per_block == 0);
                     if (source && (!pitch_ok || fg.swap_rb)) {
-                        repacked.resize(static_cast<size_t>(tight) * rows * depth);
+                        repacked = repack_scratch.acquire(static_cast<size_t>(tight) * rows * depth);
                         for (uint32_t z = 0; z < depth; z++)
                             for (uint32_t y = 0; y < rows; y++) {
                                 const uint8_t* from = source + (static_cast<size_t>(z) * rows + y) * pitch;
@@ -973,7 +1023,9 @@ namespace conduit::gles {
                     const uint32_t pitch = r.buffer_row_pitch ? r.buffer_row_pitch : w * info.bytes_per_block;
                     attach_scratch(true, *t, r.mip, r.layer);
                     set_pack_row(0);
-                    std::vector<uint32_t> wide(static_cast<size_t>(w) * h * 4);
+                    static thread_local detail::reusable_scratch<uint32_t> read_scratch;
+                    auto wide = read_scratch.acquire(static_cast<size_t>(w) * h * 4);
+                    std::fill_n(wide.data(), wide.size(), 0u);
                     if (fam == family::bytes)
                         gl_.glReadPixels(static_cast<GLint>(r.x), static_cast<GLint>(r.y), static_cast<GLsizei>(w),
                                          static_cast<GLsizei>(h), GL_RGBA, GL_UNSIGNED_BYTE, wide.data());
@@ -1760,6 +1812,12 @@ namespace conduit::gles {
                     dev_.report_once("an indexed draw was recorded without an index buffer");
                     return false;
                 }
+#ifdef __EMSCRIPTEN__
+                if (!element_array(b->desc.usage)) {
+                    dev_.report_once("WebGL indexed draw requires a dedicated index buffer");
+                    return false;
+                }
+#endif
                 if (index_dirty_ || cache_.element_buffer != b->gl) {
                     gl_.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b->gl);
                     cache_.element_buffer = b->gl;

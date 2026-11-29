@@ -1,4 +1,5 @@
 #include <conduit/render_profile.hpp>
+#include "common/performance_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +18,9 @@
 #include <sys/sysctl.h>
 #elif !defined(__EMSCRIPTEN__)
 #include <unistd.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #endif
 
 namespace conduit {
@@ -61,7 +65,8 @@ namespace conduit {
         }
 
         bool is_software(const adapter_info& a) {
-            return a.type == adapter_type::cpu || a.type == adapter_type::virtual_gpu;
+            return a.type == adapter_type::cpu || a.type == adapter_type::virtual_gpu ||
+                   detail::software_renderer_name(a.name) || detail::software_renderer_name(a.driver_name);
         }
 
         constexpr uint32_t vulkan13 = (1u << 22) | (3u << 12);
@@ -165,9 +170,10 @@ namespace conduit {
                 return -1e9;
             }
             add(base, "api preference on this platform");
-            // OpenGL ES only wins when nothing else works at all, whatever the adapter bonuses add up to
-            if (a.api == api::gles)
-                add(-2000.0, "opengl es is the last resort");
+            // Prefer an actual GPU even if the only native hardware API is GLES.
+            // Software Vulkan must not outrank a hardware VideoCore/Mali/Adreno device.
+            if (is_software(a))
+                add(-1800.0, "software or virtual renderer; hardware preferred");
             switch (a.type) {
             case adapter_type::discrete:
                 add(1000, "discrete gpu");
@@ -385,6 +391,7 @@ namespace conduit {
         o.frames_in_flight = frames_in_flight;
         o.allow_async_compute = async_compute;
         o.async_pipelines = async_pipelines;
+        o.pipeline_threads = pipeline_threads;
         return o;
     }
 
@@ -478,7 +485,9 @@ namespace conduit {
         const bool discrete = adapter.type == adapter_type::discrete;
         const bool unified = have_caps ? f.unified_memory : adapter.type == adapter_type::integrated;
         const workload load = user.workload;
-        const bool constrained = system.mobile() || system.browser() || load == workload::efficiency;
+        const bool constrained = system.mobile() || system.browser() || load == workload::efficiency ||
+                                 (system.logical_cores != 0 && system.logical_cores <= 4) ||
+                                 (system.memory_bytes != 0 && system.memory_bytes <= (4ull << 30));
 
         const auto decide = [&](const char* feature, bool available, bool wanted, std::string reason) {
             const render_profile::verdict v = !available ? render_profile::verdict::unavailable
@@ -586,9 +595,9 @@ namespace conduit {
             decide("async pipelines", off_thread, true,
                    off_thread ? "pipelines compile off the render thread; a draw is skipped rather than stalled"
                               : "this api compiles pipelines where it is asked to");
-        p.pipeline_threads = !off_thread || system.logical_cores < 4
-                                 ? 1
-                                 : std::clamp(system.logical_cores / 2, 1u, constrained ? 2u : 4u);
+        p.pipeline_threads = off_thread ? detail::pipeline_worker_count(system.logical_cores,
+                                                                         system.performance_cores,
+                                                                         constrained) : 1u;
 
         // memory: stay under what the gpu can hold without paging, and size the upload ring to the tier
         const uint64_t usable = usable_memory(adapter);
@@ -600,7 +609,8 @@ namespace conduit {
         if (load == workload::texture_heavy)
             p.upload_ring_bytes *= 2;
         if (constrained)
-            p.upload_ring_bytes = (std::min)(p.upload_ring_bytes, uint64_t{16} << 20);
+            p.upload_ring_bytes = (std::min)(p.upload_ring_bytes,
+                (system.memory_bytes && system.memory_bytes <= (2ull << 30) ? uint64_t{4} : uint64_t{8}) << 20);
         if (p.memory_budget_bytes)
             p.upload_ring_bytes =
                 (std::min)(p.upload_ring_bytes, (std::max)(p.memory_budget_bytes / 32, uint64_t{4} << 20));
@@ -781,10 +791,25 @@ namespace conduit {
         const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
         if (pages > 0 && page > 0)
             info.memory_bytes = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page);
+        // Count only cores that this process can actually schedule on (cpusets,
+        // mobile affinity restrictions and container CPU masks).
+        uint32_t cpu_limit = info.logical_cores;
+#if defined(__linux__)
+        cpu_set_t allowed;
+        CPU_ZERO(&allowed);
+        const bool have_affinity = sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && CPU_COUNT(&allowed) > 0;
+        if (have_affinity) {
+            info.logical_cores = info.performance_cores = static_cast<uint32_t>(CPU_COUNT(&allowed));
+            cpu_limit = CPU_SETSIZE;
+        }
+#endif
         // big.little: the cores that reach the highest frequency are the fast ones
         uint64_t top = 0;
         uint32_t fast = 0;
-        for (uint32_t cpu = 0; cpu < info.logical_cores; cpu++) {
+        for (uint32_t cpu = 0; cpu < cpu_limit; cpu++) {
+#if defined(__linux__)
+            if (have_affinity && !CPU_ISSET(cpu, &allowed)) continue;
+#endif
             const std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpufreq/cpuinfo_max_freq";
             uint64_t khz = 0;
             if (std::FILE* file = std::fopen(path.c_str(), "r")) {

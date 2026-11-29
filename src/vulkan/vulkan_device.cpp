@@ -1,4 +1,6 @@
 #include "vulkan/vulkan_device.hpp"
+#include "common/performance_policy.hpp"
+#include <conduit/render_profile.hpp>
 
 #include "vulkan/vulkan_convert.hpp"
 
@@ -478,8 +480,10 @@ namespace conduit::vk {
         }
 
         if (options_.async_pipelines && !std::getenv("CONDUIT_SYNC_PIPELINES")) {
-            const uint32_t cores = std::max(1u, std::thread::hardware_concurrency());
-            const uint32_t workers = std::clamp(cores / 2, 1u, 4u);
+            const auto host = conduit::query_system();
+            const uint32_t workers = conduit::detail::pipeline_worker_count(host.logical_cores,
+                host.performance_cores, host.mobile() || (host.memory_bytes && host.memory_bytes <= (4ull << 30)),
+                options_.pipeline_threads);
             for (uint32_t i = 0; i < workers; i++)
                 compile_threads_.emplace_back([this] { compile_worker(); });
         }
@@ -1962,11 +1966,12 @@ namespace conduit::vk {
             return r;
         }
 
-        std::vector<VkSemaphore> wait_sems, signal_sems;
-        std::vector<VkPipelineStageFlags> wait_stages;
-        std::vector<uint64_t> wait_values, signal_values;
-
         if (timeline_native_) {
+            thread_local std::vector<VkSemaphore> wait_sems, signal_sems;
+            thread_local std::vector<VkPipelineStageFlags> wait_stages;
+            thread_local std::vector<uint64_t> wait_values, signal_values;
+            wait_sems.clear(); signal_sems.clear(); wait_stages.clear();
+            wait_values.clear(); signal_values.clear();
             for (const timeline_op& w : waits) {
                 wait_sems.push_back(w.target->semaphore);
                 wait_values.push_back(w.value);
