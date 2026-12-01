@@ -1,3 +1,4 @@
+#include <conduit/submission.hpp>
 #include "d3d12/d3d12_device.hpp"
 
 #include "d3d12/d3d12_convert.hpp"
@@ -82,6 +83,7 @@ namespace conduit::d3d12 {
         groups_ = {};
         dynamic_offsets_ = {};
         dynamic_counts_ = {};
+        validated_groups_ = {};
         dirty_sets_ = 0;
         table_dirty_ = 0;
         bound_tables_ = {};
@@ -151,7 +153,7 @@ namespace conduit::d3d12 {
                 fail("barrier on an unknown buffer");
                 continue;
             }
-            if (device_.use_validator_)
+            if (device_.use_validator_ && (bb.src_queue == bb.dst_queue || queue_ == bb.src_queue))
                 device_.validator_.barrier(bb);
             if (buf->desc.memory == memory_class::upload || buf->desc.memory == memory_class::readback ||
                 buf->desc.cross_queue)
@@ -596,7 +598,9 @@ namespace conduit::d3d12 {
             fail("SetBindGroup: expected " + std::to_string(g->dynamic_count) + " dynamic offsets, got " +
                  std::to_string(offsets.size()));
         if (device_.use_validator_)
-            device_.validator_.expect_all(g->bound, "SetBindGroup");
+            validated_groups_[set].validate(group, device_.validator_, [&] {
+                return device_.validator_.expect_all(g->bound, "SetBindGroup");
+            });
         const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(offsets.size()), max_dynamic_offsets);
         if (groups_[set] == group && dynamic_counts_[set] == count &&
             std::equal(offsets.begin(), offsets.begin() + count, dynamic_offsets_[set].begin()))
@@ -617,13 +621,9 @@ namespace conduit::d3d12 {
     }
 
     void cmd_list::push_constants(const void* data, uint32_t bytes, uint32_t offset) {
-        if (offset + bytes > max_push_constant_bytes) {
-            fail("PushConstants exceed the limit");
-            return;
-        }
-        std::memcpy(reinterpret_cast<uint8_t*>(push_.data()) + offset, data, bytes);
-        push_used_ = (std::max)(push_used_, offset + bytes);
-        push_dirty_ = true;
+        if (!detail::update_push_bytes(push_.data(), max_push_constant_bytes, push_used_, push_dirty_,
+                                       data, bytes, offset))
+            fail("PushConstants exceed the limit or have no data");
     }
 
     void cmd_list::set_viewport(const viewport& v) {
@@ -794,6 +794,11 @@ namespace conduit::d3d12 {
                     if (param < 0)
                         continue;
                     const D3D12_GPU_VIRTUAL_ADDRESS address = g.dynamic_base[k] + dynamic_offsets_[i][k];
+                    const uint32_t bit = 1u << k;
+                    if ((sent.dynamic_valid & bit) && sent.dynamic[k] == address)
+                        continue;
+                    sent.dynamic_valid |= bit;
+                    sent.dynamic[k] = address;
                     if (pipeline_.compute)
                         list_->SetComputeRootConstantBufferView(param, address);
                     else
@@ -840,10 +845,13 @@ namespace conduit::d3d12 {
     }
 
     void cmd_list::draw_indexed_indirect(buffer_handle args, uint64_t offset, uint32_t max_draws, uint32_t stride) {
+        if (!max_draws)
+            return;
+        stride = indexed_draw_stride(stride);
         if (pipeline_pending_)
             return;
         buffer_rec* a = device_.buffers_.get(args);
-        if (!a || !have_pipeline_ || !in_rendering_ || !have_index_) {
+        if (!a || !valid_indexed_draw_range(a->desc, {args, offset, max_draws, stride}) || !have_pipeline_ || !in_rendering_ || !have_index_) {
             fail("DrawIndexedIndirect: missing buffer, pipeline, index buffer or rendering pass");
             return;
         }
@@ -862,12 +870,20 @@ namespace conduit::d3d12 {
 
     void cmd_list::draw_indexed_indirect_count(buffer_handle args, uint64_t offset, buffer_handle count_buffer,
                                                uint64_t count_offset, uint32_t max_draws, uint32_t stride) {
+        if (!max_draws)
+            return;
+        stride = indexed_draw_stride(stride);
         if (pipeline_pending_)
             return;
         buffer_rec* a = device_.buffers_.get(args);
         buffer_rec* c = device_.buffers_.get(count_buffer);
-        if (!a || !c || !have_pipeline_ || !in_rendering_ || !have_index_) {
+        if (!a || !valid_indexed_draw_range(a->desc, {args, offset, max_draws, stride}) || !c || !have_pipeline_ || !in_rendering_ || !have_index_) {
             fail("DrawIndexedIndirectCount: missing buffer, pipeline, index buffer or rendering pass");
+            return;
+        }
+        if (count_offset % 4 || !has(c->desc.usage, buffer_usage::indirect) || count_offset > c->desc.size ||
+            c->desc.size - count_offset < 4) {
+            fail("DrawIndexedIndirectCount: invalid count range");
             return;
         }
         if (device_.use_validator_) {

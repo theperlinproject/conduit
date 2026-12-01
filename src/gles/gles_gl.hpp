@@ -126,6 +126,9 @@
 // OpenGL ES 3.1, 3.2 and extension entry points. Any of these may be null. The types are spelled out so the table
 // builds against headers that stop at ES 3.0 (Emscripten) and so one name can come from either core or an extension.
 #define CONDUIT_GLES_OPTIONAL(X)                                                                                       \
+    X(glProgramBinary, void, (GLuint, GLenum, const void*, GLsizei))                                                    \
+    X(glGetProgramBinary, void, (GLuint, GLsizei, GLsizei*, GLenum*, void*))                                             \
+    X(glProgramParameteri, void, (GLuint, GLenum, GLint))                                                               \
     X(glMapBufferRange, void*, (GLenum, GLintptr, GLsizeiptr, GLbitfield))                                             \
     X(glUnmapBuffer, GLboolean, (GLenum))                                                                              \
     X(glDispatchCompute, void, (GLuint, GLuint, GLuint))                                                               \

@@ -1,5 +1,6 @@
 #pragma once
 #include <conduit/device.hpp>
+#include "common/command_state.hpp"
 #include "common/binding_lookup.hpp"
 #include "common/counters.hpp"
 #include "common/handle_pool.hpp"
@@ -338,6 +339,7 @@ namespace conduit::d3d12 {
         std::array<bind_group_handle, max_bind_groups> groups_{};
         std::array<std::array<uint32_t, max_dynamic_offsets>, max_bind_groups> dynamic_offsets_{};
         std::array<uint32_t, max_bind_groups> dynamic_counts_{};
+        std::array<detail::validation_stamp<bind_group_handle>, max_bind_groups> validated_groups_{};
         // dirty_sets_: root arguments to send again; table_dirty_: of those, the ones whose descriptor tables
         // changed too (a new group or root signature). a draw that only moves a dynamic offset sends just its CBV
         uint32_t dirty_sets_ = 0;
@@ -354,6 +356,8 @@ namespace conduit::d3d12 {
         struct sent_tables {
             D3D12_GPU_DESCRIPTOR_HANDLE table{};
             D3D12_GPU_DESCRIPTOR_HANDLE samplers{};
+            std::array<D3D12_GPU_VIRTUAL_ADDRESS, max_dynamic_offsets> dynamic{};
+            uint32_t dynamic_valid = 0;
         };
         std::array<sent_tables, max_bind_groups> sent_tables_{};
         ID3D12CommandSignature* signature(bool dispatch, uint32_t stride);
@@ -537,6 +541,8 @@ namespace conduit::d3d12 {
         std::mutex signature_mutex_;
         std::unordered_map<uint64_t, winrt::com_ptr<ID3D12CommandSignature>> signatures_;
 
+        // CreatePipelineLibrary may retain the supplied memory for its lifetime.
+        std::vector<uint8_t> pipeline_library_data_;
         winrt::com_ptr<ID3D12PipelineLibrary> pipeline_library_;
         // the library synchronises itself except for loads of one name from several threads: those take the
         // stripe of their name, so compile threads load different pipelines at once. stores and

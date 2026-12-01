@@ -1,6 +1,8 @@
+#include <conduit/submission.hpp>
 #include "webgpu/webgpu_internal.hpp"
 
 #include <cstdio>
+#include <bit>
 
 #if !defined(__EMSCRIPTEN__)
 #include <webgpu/wgpu.h>
@@ -339,11 +341,17 @@ namespace conduit::webgpu {
     }
 
     void webgpu_command_list::set_viewport(const viewport& v) {
+        if (viewport_set_ && viewport_.x == v.x && viewport_.y == v.y && viewport_.width == v.width &&
+            viewport_.height == v.height && viewport_.min_depth == v.min_depth && viewport_.max_depth == v.max_depth)
+            return;
         viewport_ = v;
         viewport_set_ = viewport_dirty_ = true;
     }
 
     void webgpu_command_list::set_scissor(const rect& r) {
+        if (scissor_set_ && scissor_.x == r.x && scissor_.y == r.y && scissor_.width == r.width &&
+            scissor_.height == r.height)
+            return;
         scissor_ = r;
         scissor_set_ = scissor_dirty_ = true;
     }
@@ -351,11 +359,15 @@ namespace conduit::webgpu {
     void webgpu_command_list::set_vertex_buffer(uint32_t slot, buffer_handle buffer, uint64_t offset) {
         if (slot >= max_vertex_streams)
             return;
+        if (vertex_[slot].buffer == buffer && vertex_[slot].offset == offset)
+            return;
         vertex_[slot] = {buffer, offset};
         vertex_dirty_ |= 1u << slot;
     }
 
     void webgpu_command_list::set_index_buffer(buffer_handle buffer, index_type type, uint64_t offset) {
+        if (index_buffer_ == buffer && index_type_ == type && index_offset_ == offset)
+            return;
         index_buffer_ = buffer;
         index_type_ = type;
         index_offset_ = offset;
@@ -363,6 +375,8 @@ namespace conduit::webgpu {
     }
 
     void webgpu_command_list::set_stencil_reference(uint32_t value) {
+        if (stencil_ref_ == value)
+            return;
         stencil_ref_ = value;
         stencil_dirty_ = true;
     }
@@ -421,17 +435,19 @@ namespace conduit::webgpu {
             wgpuRenderPassEncoderSetPipeline(render_.get(), p->render.get());
             pipeline_dirty_ = false;
             counters_.pipeline_binds++;
-            // a shifted stream 0 is only right for the pipeline that allowed it
+            // A new pipeline can use streams that the previous one did not.
+            // Existing native bindings are still deduplicated by sent_vertex_.
             vertex_shift_ = 0;
-            vertex_dirty_ |= 1;
+            vertex_dirty_ |= (1u << p->stream_count) - 1u;
         }
-        for (uint32_t s = 0; s < p->set_count; s++)
-            if ((dirty_sets_ & (1u << s)) && !set_native_group(s, p->sets[s].get()))
+        for (uint32_t dirty = dirty_sets_ & ((1u << p->set_count) - 1u); dirty; dirty &= dirty - 1) {
+            const uint32_t s = static_cast<uint32_t>(std::countr_zero(dirty));
+            if (!set_native_group(s, p->sets[s].get()))
                 return false;
+        }
         dirty_sets_ = 0;
-        for (uint32_t i = 0; i < p->stream_count; i++) {
-            if (!(vertex_dirty_ & (1u << i)))
-                continue;
+        for (uint32_t dirty = vertex_dirty_ & ((1u << p->stream_count) - 1u); dirty; dirty &= dirty - 1) {
+            const uint32_t i = static_cast<uint32_t>(std::countr_zero(dirty));
             buffer* b = device_.buffers_.get(vertex_[i].buffer);
             if (!b) {
                 device_.report_error("draw: vertex stream " + std::to_string(i) + " is not bound");
@@ -559,11 +575,14 @@ namespace conduit::webgpu {
 
     void webgpu_command_list::draw_indexed_indirect(buffer_handle args, uint64_t offset, uint32_t max_draws,
                                                     uint32_t stride) {
+        if (!max_draws)
+            return;
+        stride = indexed_draw_stride(stride);
         if (!prepare_draw())
             return;
         buffer* a = device_.buffers_.get(args);
         buffer* ib = device_.buffers_.get(index_buffer_);
-        if (!a || !ib) {
+        if (!a || !ib || !valid_indexed_draw_range(a->desc, {args, offset, max_draws, stride})) {
             device_.report_error("DrawIndexedIndirect: bad buffer");
             return;
         }
@@ -588,6 +607,9 @@ namespace conduit::webgpu {
 
     void webgpu_command_list::draw_indexed_indirect_count(buffer_handle args, uint64_t offset, buffer_handle count,
                                                           uint64_t count_offset, uint32_t max_draws, uint32_t stride) {
+        if (!max_draws)
+            return;
+        stride = indexed_draw_stride(stride);
 #if !defined(__EMSCRIPTEN__)
         buffer* c = device_.buffers_.get(count);
         if (c && stride == sizeof(draw_indexed_indirect_command) && device_.caps().features.draw_indirect_count) {
@@ -595,7 +617,9 @@ namespace conduit::webgpu {
             buffer* ib = device_.buffers_.get(index_buffer_);
             if (!prepare_draw())
                 return;
-            if (!a || !ib) {
+            if (!a || !ib || !valid_indexed_draw_range(a->desc, {args, offset, max_draws, stride}) ||
+                count_offset % 4 || !has(c->desc.usage, buffer_usage::indirect) || count_offset > c->desc.size ||
+                c->desc.size - count_offset < 4) {
                 device_.report_error("DrawIndexedIndirectCount: bad buffer");
                 return;
             }
@@ -639,9 +663,11 @@ namespace conduit::webgpu {
             wgpuComputePassEncoderSetPipeline(compute_.get(), p->comp.get());
             pipeline_dirty_ = false;
         }
-        for (uint32_t s = 0; s < p->set_count; s++)
-            if ((dirty_sets_ & (1u << s)) && !set_native_group(s, p->sets[s].get()))
+        for (uint32_t dirty = dirty_sets_ & ((1u << p->set_count) - 1u); dirty; dirty &= dirty - 1) {
+            const uint32_t s = static_cast<uint32_t>(std::countr_zero(dirty));
+            if (!set_native_group(s, p->sets[s].get()))
                 return false;
+        }
         dirty_sets_ = 0;
         return true;
     }

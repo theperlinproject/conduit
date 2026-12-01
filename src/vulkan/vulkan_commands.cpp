@@ -1,6 +1,7 @@
 #include "vulkan/vulkan_device.hpp"
 
 #include "vulkan/vulkan_convert.hpp"
+#include <conduit/submission.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -41,6 +42,7 @@ namespace conduit::vk {
         groups_ = {};
         dynamic_offsets_ = {};
         dynamic_counts_ = {};
+        validated_groups_ = {};
         native_sets_ = {};
         layout_sets_ = 0xFu;
         dirty_sets_ = 0;
@@ -132,7 +134,7 @@ namespace conduit::vk {
                 fail("barrier on an unknown buffer");
                 continue;
             }
-            if (device_.use_validator_)
+            if (device_.use_validator_ && (bb.src_queue == bb.dst_queue || queue_ == bb.src_queue))
                 device_.validator_.barrier(bb);
             if (buf->desc.memory == memory_class::upload || buf->desc.memory == memory_class::readback)
                 continue;
@@ -149,6 +151,10 @@ namespace conduit::vk {
             if (src_family != dst_family && !buf->desc.cross_queue) {
                 b.srcQueueFamilyIndex = src_family;
                 b.dstQueueFamilyIndex = dst_family;
+            }
+            // Logical queue handoff even if two queues share a family. A timeline wait supplies
+            // the cross-queue dependency; the release/acquire only scopes the local queue access.
+            if (bb.src_queue != bb.dst_queue) {
                 if (queue_ == bb.src_queue) {
                     b.dstStageMask = 0;
                     b.dstAccessMask = 0;
@@ -576,7 +582,9 @@ namespace conduit::vk {
             fail("SetBindGroup: expected " + std::to_string(g->dynamic_count) + " dynamic offsets, got " +
                  std::to_string(offsets.size()));
         if (device_.use_validator_)
-            device_.validator_.expect_all(g->bound, "SetBindGroup");
+            validated_groups_[set].validate(group, device_.validator_, [&] {
+                return device_.validator_.expect_all(g->bound, "SetBindGroup");
+            });
         const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(offsets.size()), max_dynamic_offsets);
         if (groups_[set] == group && dynamic_counts_[set] == count &&
             std::equal(offsets.begin(), offsets.begin() + count, dynamic_offsets_[set].begin()))
@@ -590,13 +598,9 @@ namespace conduit::vk {
     }
 
     void cmd_list::push_constants(const void* data, uint32_t bytes, uint32_t offset) {
-        if (offset + bytes > max_push_constant_bytes) {
-            fail("PushConstants exceed the limit");
-            return;
-        }
-        std::memcpy(push_.data() + offset, data, bytes);
-        push_used_ = (std::max)(push_used_, offset + bytes);
-        push_dirty_ = true;
+        if (!detail::update_push_bytes(push_.data(), max_push_constant_bytes, push_used_, push_dirty_,
+                                       data, bytes, offset))
+            fail("PushConstants exceed the limit or have no data");
     }
 
     void cmd_list::set_viewport(const viewport& v) {
@@ -762,22 +766,28 @@ namespace conduit::vk {
     }
 
     void cmd_list::draw_indexed_indirect(buffer_handle args, uint64_t offset, uint32_t max_draws, uint32_t stride) {
+        if (!max_draws)
+            return;
+        stride = indexed_draw_stride(stride);
         if (pipeline_pending_)
             return;
         buffer_rec* a = device_.buffers_.get(args);
-        if (!a || !have_pipeline_ || !in_rendering_ || !have_index_) {
+        if (!a || !valid_indexed_draw_range(a->desc, {args, offset, max_draws, stride}) || !have_pipeline_ || !in_rendering_ || !have_index_) {
             fail("DrawIndexedIndirect: missing buffer, pipeline, index buffer or rendering pass");
             return;
         }
         if (device_.use_validator_)
             device_.validator_.expect_buffer(args, state::indirect_argument, "DrawIndexedIndirect args");
         flush_bindings();
-        if (device_.caps_.features.multi_draw_indirect || max_draws <= 1) {
-            device_.fn_.vkCmdDrawIndexedIndirect(cmd_, a->buffer, offset, max_draws, stride);
-        } else {
-            for (uint32_t i = 0; i < max_draws; i++)
-                device_.fn_.vkCmdDrawIndexedIndirect(cmd_, a->buffer, offset + static_cast<uint64_t>(i) * stride, 1,
-                                                     stride);
+        // Respect the actual hardware limit, including devices that only support one indirect draw.
+        const uint32_t limit = device_.caps_.features.multi_draw_indirect
+                                   ? std::max(1u, device_.caps_.limits.max_indirect_draw_count) : 1u;
+        for (uint32_t remaining = max_draws; remaining;) {
+            const uint32_t n = std::min(remaining, limit);
+            device_.fn_.vkCmdDrawIndexedIndirect(cmd_, a->buffer, offset, n, stride);
+            remaining -= n;
+            if (remaining)
+                offset += static_cast<uint64_t>(n) * stride;
         }
         counters_.draws += max_draws;
         counters_.indirect++;
@@ -785,11 +795,14 @@ namespace conduit::vk {
 
     void cmd_list::draw_indexed_indirect_count(buffer_handle args, uint64_t offset, buffer_handle count_buffer,
                                                uint64_t count_offset, uint32_t max_draws, uint32_t stride) {
+        if (!max_draws)
+            return;
+        stride = indexed_draw_stride(stride);
         if (pipeline_pending_)
             return;
         buffer_rec* a = device_.buffers_.get(args);
         buffer_rec* c = device_.buffers_.get(count_buffer);
-        if (!a || !c || !have_pipeline_ || !in_rendering_ || !have_index_) {
+        if (!a || !valid_indexed_draw_range(a->desc, {args, offset, max_draws, stride}) || !c || !have_pipeline_ || !in_rendering_ || !have_index_) {
             fail("DrawIndexedIndirectCount: missing buffer, pipeline, index buffer or rendering pass");
             return;
         }
@@ -797,6 +810,11 @@ namespace conduit::vk {
         if (!device_.caps_.features.draw_indirect_count) {
             // no count support: run every slot, as the other backends do; the culling pass zeroes the unused ones
             draw_indexed_indirect(args, offset, max_draws, stride);
+            return;
+        }
+        if (max_draws > device_.caps_.limits.max_indirect_draw_count || count_offset % 4 ||
+            !has(c->desc.usage, buffer_usage::indirect) || count_offset > c->desc.size || c->desc.size - count_offset < 4) {
+            fail("DrawIndexedIndirectCount: invalid count range or device limit");
             return;
         }
         if (device_.use_validator_) {

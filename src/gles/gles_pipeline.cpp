@@ -232,6 +232,14 @@ namespace conduit::gles {
                     break;
                 }
             }
+            // Preserve the final layout's binding order and duplicate-binding semantics.
+            for (uint32_t binding = 0; binding < l.sets[s].size(); ++binding) {
+                const layout_slot& slot = l.sets[s][binding];
+                if (slot.present && (slot.type == binding_type::uniform_buffer ||
+                    slot.type == binding_type::uniform_buffer_dynamic || slot.type == binding_type::storage_buffer ||
+                    slot.type == binding_type::storage_buffer_rw || slot.type == binding_type::storage_texture_rw))
+                    l.resource_bindings[s].push_back(binding);
+            }
         }
         if (desc.push_constant_bytes) {
             l.push_slot = l.uniform_blocks++;
@@ -394,55 +402,99 @@ namespace conduit::gles {
             for (const stage_source& s : stages)
                 std::fprintf(stderr, "[gles] %s:\n%s\n", label.c_str(), s.translated.glsl.c_str());
 
-        bool linked = thread_.call([&] {
-            // no status is read before the link: every query waits for the compiler, and drivers that compile in the
-            // background (browsers among them) work on all the stages at once until then
-            std::vector<std::pair<GLuint, const char*>> shaders;
-            const auto compile = [&](GLenum type, const char* source) {
-                const GLuint s = gl_.glCreateShader(type);
-                gl_.glShaderSource(s, 1, &source, nullptr);
-                gl_.glCompileShader(s);
-                shaders.emplace_back(s, source);
-            };
-            for (const stage_source& s : stages)
-                compile(s.type, s.translated.glsl.c_str());
+        // Exact translated GLSL (including shader stage and layout-derived bindings) is the persistent key.
+        // Uniform/block mappings are rebuilt below after binary load just as after source linking.
+        std::string binary_key;
+        if (caps_.features.pipeline_cache_blob) {
+            binary_key = "gles-program-v1";
+            for (const stage_source& s : stages) {
+                binary_key += std::to_string(s.type) + ":" + std::to_string(s.translated.glsl.size()) + ":";
+                binary_key += s.translated.glsl;
+            }
             if (graphics && !graphics->fragment)
-                compile(GL_FRAGMENT_SHADER, empty_fragment(features_.glsl_version));
-            const GLuint program = gl_.glCreateProgram();
-            for (const auto& [s, source] : shaders)
-                gl_.glAttachShader(program, s);
-            gl_.glLinkProgram(program);
+                binary_key += empty_fragment(features_.glsl_version);
+        }
+        bool linked = thread_.call([&] {
+            GLuint program = gl_.glCreateProgram();
             GLint ok = 0;
-            gl_.glGetProgramiv(program, GL_LINK_STATUS, &ok);
-            if (!ok) {
-                bool compiled = true;
-                for (const auto& [s, source] : shaders) {
-                    GLint status = 0;
-                    gl_.glGetShaderiv(s, GL_COMPILE_STATUS, &status);
-                    if (status)
-                        continue;
-                    compiled = false;
-                    GLint length = 0;
-                    gl_.glGetShaderiv(s, GL_INFO_LOG_LENGTH, &length);
-                    std::string log(static_cast<size_t>(std::max(length, 1)), '\0');
-                    gl_.glGetShaderInfoLog(s, length, nullptr, log.data());
-                    report_error("GLSL compile failed (" + label + "):\n" + log + "\n--- source ---\n" + source);
-                }
-                if (compiled) {
-                    GLint length = 0;
-                    gl_.glGetProgramiv(program, GL_INFO_LOG_LENGTH, &length);
-                    std::string log(static_cast<size_t>(std::max(length, 1)), '\0');
-                    gl_.glGetProgramInfoLog(program, length, nullptr, log.data());
-                    report_error("GLSL link failed (" + label + "): " + log);
-                } else {
-                    report_error("CreatePipeline (" + label + "): a shader did not compile");
+            if (!binary_key.empty()) {
+                if (const auto* cached = binary_cache_.find(binary_key)) {
+                    gl_.glProgramBinary(program, cached->format, cached->bytes.data(), static_cast<GLsizei>(cached->bytes.size()));
+                    gl_.glGetProgramiv(program, GL_LINK_STATUS, &ok);
+                    if (!ok) {
+                        binary_cache_.erase(binary_key);
+                        drain_errors();
+                        gl_.glDeleteProgram(program);
+                        program = gl_.glCreateProgram();
+                    }
                 }
             }
-            for (const auto& [s, source] : shaders)
-                gl_.glDeleteShader(s);
             if (!ok) {
-                gl_.glDeleteProgram(program);
-                return false;
+                if (!binary_key.empty())
+                    gl_.glProgramParameteri(program, 0x8257 /* GL_PROGRAM_BINARY_RETRIEVABLE_HINT */, GL_TRUE);
+                // no status is read before the link: every query waits for the compiler, and drivers that compile in the
+                // background (browsers among them) work on all the stages at once until then
+                std::vector<std::pair<GLuint, const char*>> shaders;
+                const auto compile = [&](GLenum type, const char* source) {
+                    const GLuint s = gl_.glCreateShader(type);
+                    gl_.glShaderSource(s, 1, &source, nullptr);
+                    gl_.glCompileShader(s);
+                    shaders.emplace_back(s, source);
+                };
+                for (const stage_source& s : stages)
+                    compile(s.type, s.translated.glsl.c_str());
+                if (graphics && !graphics->fragment)
+                    compile(GL_FRAGMENT_SHADER, empty_fragment(features_.glsl_version));
+                for (const auto& [s, source] : shaders)
+                    gl_.glAttachShader(program, s);
+                gl_.glLinkProgram(program);
+                gl_.glGetProgramiv(program, GL_LINK_STATUS, &ok);
+                if (!ok) {
+                    bool compiled = true;
+                    for (const auto& [s, source] : shaders) {
+                        GLint status = 0;
+                        gl_.glGetShaderiv(s, GL_COMPILE_STATUS, &status);
+                        if (status)
+                            continue;
+                        compiled = false;
+                        GLint length = 0;
+                        gl_.glGetShaderiv(s, GL_INFO_LOG_LENGTH, &length);
+                        std::string log(static_cast<size_t>(std::max(length, 1)), '\0');
+                        gl_.glGetShaderInfoLog(s, length, nullptr, log.data());
+                        report_error("GLSL compile failed (" + label + "):\n" + log + "\n--- source ---\n" + source);
+                    }
+                    if (compiled) {
+                        GLint length = 0;
+                        gl_.glGetProgramiv(program, GL_INFO_LOG_LENGTH, &length);
+                        std::string log(static_cast<size_t>(std::max(length, 1)), '\0');
+                        gl_.glGetProgramInfoLog(program, length, nullptr, log.data());
+                        report_error("GLSL link failed (" + label + "): " + log);
+                    } else {
+                        report_error("CreatePipeline (" + label + "): a shader did not compile");
+                    }
+                }
+                for (const auto& [s, source] : shaders)
+                    gl_.glDeleteShader(s);
+                if (!ok) {
+                    gl_.glDeleteProgram(program);
+                    return false;
+                }
+                if (!binary_key.empty()) {
+                    GLint length = 0;
+                    gl_.glGetProgramiv(program, 0x8741 /* GL_PROGRAM_BINARY_LENGTH */, &length);
+                    if (length > 0 && static_cast<size_t>(length) <= detail::program_binary_cache::max_entry) {
+                        detail::program_binary_cache::binary binary;
+                        binary.bytes.resize(static_cast<size_t>(length));
+                        GLsizei written = 0;
+                        GLenum format = 0;
+                        gl_.glGetProgramBinary(program, length, &written, &format, binary.bytes.data());
+                        if (written > 0 && written <= length) {
+                            binary.format = format;
+                            binary.bytes.resize(static_cast<size_t>(written));
+                            binary_cache_.insert(binary_key, std::move(binary));
+                        }
+                    }
+                }
             }
             p.program = program;
 

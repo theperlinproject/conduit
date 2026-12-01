@@ -157,6 +157,7 @@ namespace conduit::d3d11 {
         f.unified_memory = caps_.adapter.type == adapter_type::integrated || caps_.adapter.type == adapter_type::cpu;
         f.tearing = inst_->tearing;
         f.multi_draw_indirect = false;
+        f.indexed_indirect = f.compute_dispatch = true;
         f.draw_indirect_count = false;
         f.async_compute = false;
         f.dedicated_copy_queue = false;
@@ -366,6 +367,7 @@ namespace conduit::d3d11 {
         bind_group g;
         g.layout = desc.layout;
         g.entries.assign(desc.entries.begin(), desc.entries.end());
+        g.lookup.assign(g.entries);
         // a per-frame group is bound about once, so it resolves its views at that bind instead
         if (!desc.per_frame)
             g.views.resize(g.entries.size());
@@ -1114,9 +1116,10 @@ namespace conduit::d3d11 {
     }
 
     void device::submit(queue_type, const submit_desc& desc) {
+        list_counters total;
         for (conduit::command_list* base : desc.lists) {
             auto* list = static_cast<cmd_list*>(base);
-            counters_.add(list->counters());
+            total += list->counters();
             list->finish();
         }
         {
@@ -1134,6 +1137,7 @@ namespace conduit::d3d11 {
             for (conduit::command_list* base : desc.lists)
                 free_lists_.push_back(static_cast<cmd_list*>(base));
         }
+        counters_.add(total);
         counters_.count_submit();
     }
 

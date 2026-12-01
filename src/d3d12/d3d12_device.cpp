@@ -1413,6 +1413,7 @@ namespace conduit::d3d12 {
                                                    ? conduit::queue_type::graphics
                                                    : requested;
         queue_info& q = queues_[static_cast<size_t>(queue_type)];
+        list_counters total;
         thread_local std::vector<ID3D12CommandList*> native;
         native.clear();
         native.reserve(desc.lists.size());
@@ -1421,9 +1422,10 @@ namespace conduit::d3d12 {
             if (list->open_labels() != 0)
                 report_error("command list submitted with an open debug label");
             list->end();
-            counters_.add(list->counters());
+            total += list->counters();
             native.push_back(list->native());
         }
+        counters_.add(total);
         std::lock_guard lock(q.mutex);
         for (const fence_op& w : desc.waits)
             if (fence_rec* f = fences_.get(w.fence))
@@ -1502,7 +1504,7 @@ namespace conduit::d3d12 {
                 report_error("frame wait did not complete");
         }
         reset_slot(slot_);
-        retire_.collect(completed());
+        retire_.collect_if_pending([this] { return completed(); });
     }
 
     void device::end_frame() {
@@ -1510,7 +1512,7 @@ namespace conduit::d3d12 {
             slot_serials_[slot_][i] = queues_[i].serial.load();
         in_frame_ = false;
         retire_.seal(slot_serials_[slot_]);
-        retire_.collect(completed());
+        retire_.collect_if_pending([this] { return completed(); });
     }
 
     void device::wait_idle() {
@@ -1525,7 +1527,7 @@ namespace conduit::d3d12 {
                 now[i] = queues_[i].serial.load();
             retire_.seal(now);
         }
-        retire_.collect(completed());
+        retire_.collect_if_pending([this] { return completed(); });
     }
 
     device_stats device::stats() const {
@@ -1546,7 +1548,7 @@ namespace conduit::d3d12 {
             return {};
         std::lock_guard lock(library_mutex_);
         const SIZE_T size = pipeline_library_->GetSerializedSize();
-        if (!size)
+        if (!size || size > (128u << 20))
             return {};
         std::vector<uint8_t> data(size);
         if (FAILED(pipeline_library_->Serialize(data.data(), size)))

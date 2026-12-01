@@ -191,6 +191,10 @@ a timer that number does not move with machine load, so it is the one to compare
 - Indirect draws use multi-draw indirect and GPU-side draw counts where the driver supports them. Otherwise they fall back to a loop.
 - Pipelines compile off the render thread where the API allows it, and pipeline caches can be saved and reloaded.
 
+See [hot-path optimizations and CPU benchmark results](docs/HOT_PATH_OPTIMIZATION.md) for additional renderer changes and reproducible comparisons.
+
+See [GPU-driven submission and scheduling](docs/SUBMISSION_OPTIMIZATION.md) for the new indirect batching, GPU culling, asynchronous upload, persistent pipeline cache, parallel recording and render-pass fusion helpers and their integration contracts.
+
 ## Style
 
 `.clang-format` and `.clang-tidy` define the house style: snake_case everywhere, a trailing underscore on private members,

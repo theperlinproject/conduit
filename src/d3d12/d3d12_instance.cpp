@@ -311,14 +311,20 @@ namespace conduit::d3d12 {
         }
 
         if (const auto device1 = device_.try_as<ID3D12Device1>()) {
-            HRESULT lr =
-                device1->CreatePipelineLibrary(options_.pipeline_cache_data.data(), options_.pipeline_cache_data.size(),
-                                               winrt::guid_of<ID3D12PipelineLibrary>(), pipeline_library_.put_void());
-            if (FAILED(lr) && !options_.pipeline_cache_data.empty())
+            if (!options_.pipeline_cache_data.empty() && options_.pipeline_cache_data.size() <= (128u << 20))
+                pipeline_library_data_.assign(options_.pipeline_cache_data.begin(), options_.pipeline_cache_data.end());
+            HRESULT lr = device1->CreatePipelineLibrary(
+                pipeline_library_data_.empty() ? nullptr : pipeline_library_data_.data(), pipeline_library_data_.size(),
+                winrt::guid_of<ID3D12PipelineLibrary>(), pipeline_library_.put_void());
+            if (FAILED(lr) && !pipeline_library_data_.empty()) {
+                pipeline_library_ = nullptr;
+                std::vector<uint8_t>().swap(pipeline_library_data_);
                 device1->CreatePipelineLibrary(nullptr, 0, winrt::guid_of<ID3D12PipelineLibrary>(),
                                                pipeline_library_.put_void());
+            }
         }
 
+        options_.pipeline_cache_data = {};
         frame_groups_.resize(options_.frames_in_flight);
         slot_serials_.assign(options_.frames_in_flight, queue_serials{});
         fill_caps();
@@ -368,6 +374,7 @@ namespace conduit::d3d12 {
             f.work_graphs = o21.WorkGraphsTier >= D3D12_WORK_GRAPHS_TIER_1_0;
         f.multi_draw_indirect = f.draw_indirect_count = f.draw_indirect_first_instance = true;
         f.gpu_driven = true;
+        f.indexed_indirect = f.compute_dispatch = f.gpu_queue_waits = true;
         f.async_compute = options_.allow_async_compute;
         f.dedicated_copy_queue = true;
         f.timestamp_queries = true;

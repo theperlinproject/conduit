@@ -56,6 +56,7 @@ include(conduit_shaders)
 
 set(CONDUIT_SOURCES
     src/core.cpp
+    src/submission.cpp
     src/shader_library.cpp
     src/render_profile.cpp
     src/vendor/vendor.cpp

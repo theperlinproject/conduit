@@ -182,6 +182,7 @@ namespace conduit::webgpu {
         const auto has = [&](WGPUFeatureName f) { return wgpuDeviceHasFeature(device_.get(), f) != 0; };
         device_features& f = caps_.features;
         f.sampler_anisotropy = true;
+        f.indexed_indirect = f.compute_dispatch = true;
         f.texture_compression_bc = has(WGPUFeatureName_TextureCompressionBC);
         f.timestamp_queries = false;
         f.depth_clip_control = has(WGPUFeatureName_DepthClipControl);
@@ -199,6 +200,7 @@ namespace conduit::webgpu {
         f.draw_indirect_count = has(static_cast<WGPUFeatureName>(WGPUNativeFeature_MultiDrawIndirectCount));
 #endif
 
+        f.gpu_driven = f.multi_draw_indirect && f.draw_indirect_count;
         const bool f32_filter = has(WGPUFeatureName_Float32Filterable);
         const bool f32_blend = has(WGPUFeatureName_Float32Blendable);
         const bool rg11 = has(WGPUFeatureName_RG11B10UfloatRenderable);
@@ -629,14 +631,16 @@ namespace conduit::webgpu {
     }
 
     void webgpu_device::submit(queue_type, const submit_desc& desc) {
+        list_counters total;
         thread_local std::vector<WGPUCommandBuffer> commands;
         commands.clear();
         for (command_list* base : desc.lists) {
             auto* list = static_cast<webgpu_command_list*>(base);
-            counters_.add(list->counters());
+            total += list->counters();
             if (WGPUCommandBuffer cb = list->finish())
                 commands.push_back(cb);
         }
+        counters_.add(total);
         if (!commands.empty()) {
 #if defined(__EMSCRIPTEN__)
             wgpuQueueSubmit(queue_.get(), commands.size(), commands.data());

@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -27,9 +29,37 @@ namespace conduit::detail {
         };
         std::shared_ptr<state> state_;
     public:
+        struct recycler {
+            std::weak_ptr<state> weak;
+            void operator()(const snapshot* ptr) const noexcept {
+                std::unique_ptr<snapshot> owned(const_cast<snapshot*>(ptr));
+                if (auto s = weak.lock()) {
+                    std::lock_guard lock(s->mutex);
+                    if (s->slots == 0 || owned->capacity > s->budget)
+                        return;
+                    // A pool full of small buffers should not permanently miss on larger uploads.
+                    // Prefer retaining a larger reusable allocation; drop smaller idle ones only
+                    // when necessary, never an upload still in use.
+                    while (!s->idle.empty() && (s->idle.size() >= s->slots ||
+                           owned->capacity > s->budget - s->retained)) {
+                        auto smallest = std::min_element(s->idle.begin(), s->idle.end(),
+                            [](const auto& a, const auto& b) { return a->capacity < b->capacity; });
+                        if ((*smallest)->capacity >= owned->capacity)
+                            return;
+                        s->retained -= (*smallest)->capacity;
+                        if (smallest != s->idle.end() - 1)
+                            *smallest = std::move(s->idle.back());
+                        s->idle.pop_back();
+                    }
+                    s->retained += owned->capacity;
+                    s->idle.push_back(std::move(owned));
+                }
+            }
+        };
+        using lease = std::unique_ptr<const snapshot, recycler>;
         explicit snapshot_pool(size_t budget = 32u << 20, size_t slots = 8)
             : state_(std::make_shared<state>(budget, slots)) {}
-        std::shared_ptr<const snapshot> copy(const uint8_t* source, size_t length) {
+        lease copy_unique(const uint8_t* source, size_t length) {
             std::unique_ptr<snapshot> out;
             {
                 std::lock_guard lock(state_->mutex);
@@ -47,21 +77,21 @@ namespace conduit::detail {
             }
             if (!out) {
                 out = std::make_unique<snapshot>();
-                out->bytes.reset(new uint8_t[length]);
-                out->capacity = length;
+                // Size classes avoid a reallocation for small changes in upload size.
+                // Large one-off requests are exact-sized and never inflate a small pool.
+                const size_t capacity = length <= (1u << 20) && length <= state_->budget
+                    ? std::min(state_->budget, std::bit_ceil(std::max(size_t{256}, length))) : length;
+                out->bytes.reset(new uint8_t[capacity]);
+                out->capacity = capacity;
             }
             out->length = length;
             if (length) std::memcpy(out->bytes.get(), source, length);
-            return std::shared_ptr<const snapshot>(out.release(), [weak = std::weak_ptr<state>(state_)](const snapshot* ptr) noexcept {
-                std::unique_ptr<snapshot> owned(const_cast<snapshot*>(ptr));
-                if (auto s = weak.lock()) {
-                    std::lock_guard lock(s->mutex);
-                    if (s->idle.size() < s->slots && owned->capacity <= s->budget - s->retained) {
-                        s->retained += owned->capacity;
-                        s->idle.push_back(std::move(owned));
-                    }
-                }
-            });
+            return lease(out.release(), recycler{state_});
+        }
+        // Compatibility for callers that really need shared ownership. The GLES
+        // queue has one consumer and uses the allocation-free unique lease.
+        std::shared_ptr<const snapshot> copy(const uint8_t* source, size_t length) {
+            return std::shared_ptr<const snapshot>(copy_unique(source, length));
         }
     };
 }

@@ -40,9 +40,10 @@ namespace conduit {
             }
             handle_pool::slot& slot = slot_at(index);
             slot.value = std::move(value);
-            slot.alive.store(true, std::memory_order_release);
+            const uint32_t generation = slot.status.load(std::memory_order_relaxed) & generation_mask;
+            slot.status.store(alive_bit | generation, std::memory_order_release);
             live_++;
-            return h{((slot.generation & 0xFFu) << 24) | (index + 1)};
+            return h{(generation << 24) | (index + 1)};
         }
 
         T* get(h handle) const {
@@ -55,7 +56,7 @@ namespace conduit {
             if (!page)
                 return nullptr;
             handle_pool::slot& slot = page[index % page_size];
-            if (!slot.alive.load(std::memory_order_acquire) || (slot.generation & 0xFFu) != handle.generation())
+            if (slot.status.load(std::memory_order_acquire) != (alive_bit | handle.generation()))
                 return nullptr;
             return &slot.value;
         }
@@ -69,8 +70,8 @@ namespace conduit {
             if (out)
                 *out = std::move(*value);
             slot.value = T{};
-            slot.alive.store(false, std::memory_order_release);
-            slot.generation++;
+            // Resource users must still synchronize destruction with use.
+            slot.status.store((handle.generation() + 1) & generation_mask, std::memory_order_release);
             free_list_.push_back(handle.index() - 1);
             live_--;
             return true;
@@ -83,10 +84,14 @@ namespace conduit {
 
         template <class Fn> void for_each(Fn&& fn) const {
             std::lock_guard lock(mutex_);
-            for (uint32_t i = 0; i < next_; i++) {
-                handle_pool::slot& slot = slot_at(i);
-                if (slot.alive.load(std::memory_order_acquire))
-                    fn(h{((slot.generation & 0xFFu) << 24) | (i + 1)}, slot.value);
+            for (uint32_t base = 0; base < next_; base += page_size) {
+                slot* page = pages_[base / page_size].load(std::memory_order_relaxed);
+                const uint32_t count = next_ - base < page_size ? next_ - base : page_size;
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint32_t status = page[i].status.load(std::memory_order_relaxed);
+                    if (status & alive_bit)
+                        fn(h{((status & generation_mask) << 24) | (base + i + 1)}, page[i].value);
+                }
             }
         }
 
@@ -94,10 +99,11 @@ namespace conduit {
         static constexpr uint32_t page_size = 1024;
         static constexpr uint32_t max_pages = 4096;
 
+        static constexpr uint32_t generation_mask = 0xffu;
+        static constexpr uint32_t alive_bit = 0x100u;
         struct slot {
             T value{};
-            std::atomic<bool> alive{false};
-            uint32_t generation = 1;
+            std::atomic<uint32_t> status{1};
         };
 
         slot& slot_at(uint32_t index) const {

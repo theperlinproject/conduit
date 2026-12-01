@@ -135,6 +135,12 @@ namespace conduit::gles {
         report_error(message);
     }
 
+    std::vector<uint8_t> device::serialize_pipeline_cache() {
+        if (!caps_.features.pipeline_cache_blob)
+            return {};
+        return thread_.call([this] { return binary_cache_.encode(); });
+    }
+
     std::string device::debug_report() {
         std::lock_guard lock(error_mutex_);
         std::string out;
@@ -254,6 +260,8 @@ namespace conduit::gles {
         device_features& f = caps_.features;
         // only where one call really issues the batch; plain indirect draws are replayed one by one
         f.multi_draw_indirect = features_.multi_draw_indirect;
+        f.indexed_indirect = features_.indirect;
+        f.compute_dispatch = features_.compute;
         f.sampler_anisotropy = features_.anisotropy;
         f.texture_compression_bc = features_.s3tc && features_.bptc;
         f.unified_memory = true;
@@ -317,6 +325,15 @@ namespace conduit::gles {
             if (!query_features(error))
                 return false;
             fill_caps();
+            // Program binaries are optional even on ES 3.x (and absent on WebGL).
+            GLint binary_formats = 0;
+            if (gl_.glProgramBinary && gl_.glGetProgramBinary && gl_.glProgramParameteri)
+                gl_.glGetIntegerv(0x87FE /* GL_NUM_PROGRAM_BINARY_FORMATS */, &binary_formats);
+            caps_.features.pipeline_cache_blob = binary_formats > 0 &&
+                (options_.cache_gles_program_binaries || !options_.pipeline_cache_data.empty());
+            if (caps_.features.pipeline_cache_blob && !options_.pipeline_cache_data.empty())
+                binary_cache_.decode(options_.pipeline_cache_data);
+            options_.pipeline_cache_data = {};
 
             gl_.glGenVertexArrays(1, &vao_);
             gl_.glBindVertexArray(vao_);
@@ -334,11 +351,7 @@ namespace conduit::gles {
             scratch_read_ = fbos[0];
             scratch_draw_ = fbos[1];
 
-            // push constants go through a ring of uniform buffer slots, one per change
-            push_ring_size_ = 1u << 20;
-            gl_.glGenBuffers(1, &push_ring_);
-            gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, push_ring_);
-            gl_.glBufferData(GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(push_ring_size_), nullptr, GL_STREAM_DRAW);
+            // Transient uniform pages are allocated on first use.
             drain_errors();
             return true;
         });
@@ -445,7 +458,7 @@ namespace conduit::gles {
                     cache_.element_buffer = b.gl;
                 }
 #endif
-                gl_.glBindBuffer(target, b.gl);
+                bind_transfer_buffer(target, b.gl);
                 gl_.glBufferData(target, static_cast<GLsizeiptr>(size), nullptr,
                                  stream ? GL_STREAM_DRAW : GL_DYNAMIC_DRAW);
                 return gl_.glGetError() == GL_NO_ERROR;
@@ -645,6 +658,8 @@ namespace conduit::gles {
                 if (cache_.read_framebuffer == it->second.id)
                     cache_.read_framebuffer = ~0u;
                 gl_.glDeleteFramebuffers(1, &it->second.id);
+                if (last_framebuffer_ == &it->second)
+                    last_framebuffer_ = nullptr;
                 it = framebuffers_.erase(it);
             } else {
                 ++it;
@@ -765,10 +780,13 @@ namespace conduit::gles {
         for (auto& [key, fb] : framebuffers_)
             gl_.glDeleteFramebuffers(1, &fb.id);
         framebuffers_.clear();
+        last_framebuffer_ = nullptr;
         gl_.glDeleteFramebuffers(1, &scratch_read_);
         gl_.glDeleteFramebuffers(1, &scratch_draw_);
         gl_.glDeleteSamplers(1, &default_sampler_);
-        gl_.glDeleteBuffers(1, &push_ring_);
+        if (!push_buffers_.empty())
+            gl_.glDeleteBuffers(static_cast<GLsizei>(push_buffers_.size()), push_buffers_.data());
+        push_buffers_.clear();
         gl_.glDeleteVertexArrays(1, &vao_);
     }
 
@@ -801,18 +819,18 @@ namespace conduit::gles {
         // WebGL's command thread executes inline, so bufferSubData consumes the shadow
         // before this call returns. Native GLES must keep its deferred snapshot.
         b->flushed = true;
-        gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, b->gl);
+        bind_transfer_buffer(GL_COPY_WRITE_BUFFER, b->gl);
         gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(lo), static_cast<GLsizeiptr>(hi - lo),
                             b->shadow.data() + lo);
         return;
 #endif
-        auto copy = upload_snapshots_.copy(b->shadow.data() + lo, static_cast<size_t>(hi - lo));
-        thread_.post([this, handle, lo, copy] {
+        auto copy = upload_snapshots_.copy_unique(b->shadow.data() + lo, static_cast<size_t>(hi - lo));
+        thread_.post([this, handle, lo, copy = std::move(copy)] {
             buffer* target = buffers_.get(handle);
             if (!target)
                 return;
             target->flushed = true;
-            gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, target->gl);
+            bind_transfer_buffer(GL_COPY_WRITE_BUFFER, target->gl);
             gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(lo), static_cast<GLsizeiptr>(copy->size()),
                                 copy->data());
         });
@@ -883,22 +901,43 @@ namespace conduit::gles {
             lists_.push_back(std::make_unique<cmd_list>(*this, queue));
             list = lists_.back().get();
         }
-        list->begin();
+        list->begin(queue);
         return list;
     }
 
     void device::submit(queue_type, const submit_desc& desc) {
-        std::vector<std::vector<uint8_t>> streams;
+        // Most render/upload submissions contain one list and no explicit fences.
+        // Avoid the heap allocation for the list array on that path.
+        if (desc.lists.size() == 1 && desc.waits.empty() && desc.signals.empty()) {
+            detail::command_bytes stream;
+            {
+                std::lock_guard lock(list_mutex_);
+                auto* list = static_cast<cmd_list*>(desc.lists.front());
+                counters_.add(list->counters());
+                stream = list->take();
+                free_lists_.push_back(list);
+            }
+            counters_.count_submit();
+            thread_.post([this, stream = std::move(stream)]() mutable {
+                replay(stream);
+                gl_.glFlush();
+                recycle_streams(std::span<detail::command_bytes>(&stream, 1));
+            });
+            return;
+        }
+        list_counters total;
+        std::vector<detail::command_bytes> streams;
         streams.reserve(desc.lists.size());
         {
             std::lock_guard lock(list_mutex_);
             for (command_list* base : desc.lists) {
                 auto* list = static_cast<cmd_list*>(base);
-                counters_.add(list->counters());
+                total += list->counters();
                 streams.push_back(list->take());
                 free_lists_.push_back(list);
             }
         }
+        counters_.add(total);
         counters_.count_submit();
         std::vector<fence_op> waits(desc.waits.begin(), desc.waits.end());
         std::vector<fence_op> signals(desc.signals.begin(), desc.signals.end());
@@ -909,12 +948,12 @@ namespace conduit::gles {
             });
     }
 
-    void device::execute(const std::vector<std::vector<uint8_t>>& streams, const std::vector<fence_op>& waits,
+    void device::execute(const std::vector<detail::command_bytes>& streams, const std::vector<fence_op>& waits,
                          const std::vector<fence_op>& signals) {
         for (const fence_op& w : waits)
             if (!wait_now(w.fence, w.value, 10'000'000'000ull))
                 report_error("a submit waited 10 seconds on a fence that was never signalled");
-        for (const std::vector<uint8_t>& s : streams)
+        for (const detail::command_bytes& s : streams)
             replay(s);
         gl_.glFlush();
         for (const fence_op& s : signals)

@@ -233,6 +233,7 @@ namespace conduit {
                 device_features& f = caps_.features;
                 f.multi_draw_indirect = f.draw_indirect_count = f.draw_indirect_first_instance = true;
                 f.gpu_driven = true;
+                f.indexed_indirect = f.compute_dispatch = f.gpu_queue_waits = true;
                 f.async_compute = f.dedicated_copy_queue = f.timestamp_queries = true;
                 f.sampler_anisotropy = true;
                 f.texture_compression_bc = true;
@@ -481,8 +482,14 @@ namespace conduit {
             float timestamp_period_ns() const override { return 1.0f; }
 
             state_validator& validator() { return validator_; }
-            void report_device_error(const std::string& message) { device_errors_.push_back(message); }
-            std::vector<std::string> take_device_errors() { return std::move(device_errors_); }
+            void report_device_error(const std::string& message) {
+                std::lock_guard lock(error_mutex_);
+                device_errors_.push_back(message);
+            }
+            std::vector<std::string> take_device_errors() {
+                std::lock_guard lock(error_mutex_);
+                return std::move(device_errors_);
+            }
 
             void retire(std::function<void()> fn) {
                 validator_.touch();
@@ -512,6 +519,7 @@ namespace conduit {
             device_caps caps_;
             state_validator validator_;
             retire_queue retire_;
+            std::mutex list_mutex_, error_mutex_;
             std::vector<std::string> device_errors_;
             uint64_t frame_ = 0;
         };
@@ -536,7 +544,8 @@ namespace conduit {
             for (const buffer_barrier& b : buffers) {
                 if (in_rendering_)
                     error("barrier recorded inside a rendering pass");
-                device_.validator().barrier(b);
+                if (b.src_queue == b.dst_queue || queue_ == b.src_queue)
+                    device_.validator().barrier(b);
                 counters_.barriers++;
             }
         }
@@ -917,6 +926,7 @@ namespace conduit {
         }
 
         command_list* null_device::acquire_command_list(queue_type queue) {
+            std::lock_guard lock(list_mutex_);
             auto& pool = free_lists_[static_cast<size_t>(queue)];
             if (!pool.empty()) {
                 null_command_list* list = pool.back();
@@ -938,7 +948,10 @@ namespace conduit {
                     report_device_error("command list submitted with an open debug label");
                 null->run_ops();
                 counters_.add(null->counters());
-                free_lists_[static_cast<size_t>(queue)].push_back(null);
+                {
+                    std::lock_guard lock(list_mutex_);
+                    free_lists_[static_cast<size_t>(queue)].push_back(null);
+                }
             }
             submitted_[static_cast<size_t>(queue)]++;
             counters_.count_submit();

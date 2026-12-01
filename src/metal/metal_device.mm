@@ -138,6 +138,7 @@ namespace conduit::metal {
         f.hdr_output = true;
         f.tearing = true;
         f.multi_draw_indirect = false;
+        f.indexed_indirect = f.compute_dispatch = true;
         f.draw_indirect_count = false;
         f.async_compute = false;
         f.dedicated_copy_queue = false;
@@ -961,6 +962,7 @@ namespace conduit::metal {
 
     void device::submit(queue_type, const submit_desc& desc) {
         const autorelease_scope pool;
+        list_counters total;
         id<MTLCommandBuffer> last = nil;
         for (conduit::command_list* base : desc.lists) {
             id<MTLCommandBuffer> cb = static_cast<cmd_list*>(base)->finish();
@@ -980,10 +982,11 @@ namespace conduit::metal {
         {
             std::lock_guard lock(list_mutex_);
             for (conduit::command_list* base : desc.lists) {
-                counters_.add(static_cast<cmd_list*>(base)->counters());
+                total += static_cast<cmd_list*>(base)->counters();
                 free_lists_.push_back(static_cast<cmd_list*>(base));
             }
         }
+        counters_.add(total);
         counters_.count_submit();
     }
 

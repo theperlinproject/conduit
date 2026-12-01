@@ -471,8 +471,20 @@ namespace conduit::vk {
         }
 
         VkPipelineCacheCreateInfo pc{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-        pc.initialDataSize = options_.pipeline_cache_data.size();
-        pc.pInitialData = options_.pipeline_cache_data.empty() ? nullptr : options_.pipeline_cache_data.data();
+        // Validate the native cache header before passing bytes to the driver. Pipeline cache UUID
+        // can change independently of the PCI device and reported driver version.
+        const auto cache_data = options_.pipeline_cache_data;
+        if (cache_data.size() >= 32 && cache_data.size() <= (128u << 20)) {
+            uint32_t header[4]{};
+            std::memcpy(header, cache_data.data(), sizeof(header));
+            if (header[0] >= 32 && header[0] <= cache_data.size() &&
+                header[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && header[2] == phys_.props.vendorID &&
+                header[3] == phys_.props.deviceID &&
+                std::memcmp(cache_data.data() + sizeof(header), phys_.props.pipelineCacheUUID, VK_UUID_SIZE) == 0) {
+                pc.initialDataSize = cache_data.size();
+                pc.pInitialData = cache_data.data();
+            }
+        }
         if (fn_.vkCreatePipelineCache(device_, &pc, nullptr, &pipeline_cache_) != VK_SUCCESS && pc.initialDataSize) {
             pc.initialDataSize = 0;
             pc.pInitialData = nullptr;
@@ -497,6 +509,9 @@ namespace conduit::vk {
         caps_.features.buffer_device_address = f_bda;
         fill_caps(caps_.adapter);
         caps_.features.multi_draw_indirect = ef.multiDrawIndirect && ef.drawIndirectFirstInstance;
+        caps_.features.indexed_indirect = caps_.features.compute_dispatch = true;
+        caps_.features.gpu_queue_waits = timeline_native_;
+        caps_.limits.max_indirect_draw_count = phys_.props.limits.maxDrawIndirectCount;
         caps_.features.draw_indirect_first_instance = ef.drawIndirectFirstInstance;
         caps_.features.draw_indirect_count = f_count && fn_.vkCmdDrawIndexedIndirectCount;
         caps_.features.sampler_anisotropy = ef.samplerAnisotropy;
@@ -508,7 +523,7 @@ namespace conduit::vk {
         caps_.features.bindless = f_runtime_array && f_partially_bound && f_nonuniform;
         caps_.features.enhanced_barriers = sync2_;
         caps_.features.timestamp_queries = phys_.props.limits.timestampComputeAndGraphics != 0;
-        caps_.features.pipeline_cache_blob = true;
+        caps_.features.pipeline_cache_blob = pipeline_cache_ != VK_NULL_HANDLE;
         caps_.features.async_compute = queues_[1].queue != queues_[0].queue;
         caps_.features.dedicated_copy_queue =
             queues_[2].queue != queues_[0].queue && queues_[2].queue != queues_[1].queue;
@@ -1079,6 +1094,7 @@ namespace conduit::vk {
             return {};
         }
         name_object(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, reinterpret_cast<uint64_t>(rec.layout), desc.name);
+        rec.lookup.assign(rec.entries);
         return bind_layouts_.alloc(std::move(rec));
     }
 
@@ -1118,6 +1134,7 @@ namespace conduit::vk {
                     fd.pools.push_back(pool);
                 }
                 ai.descriptorPool = fd.pools[fd.used];
+                fd.touched = (std::max)(fd.touched, fd.used + 1);
                 const VkResult r = fn_.vkAllocateDescriptorSets(device_, &ai, &set);
                 if (r == VK_SUCCESS) {
                     pool_out = ai.descriptorPool;
@@ -1201,9 +1218,11 @@ namespace conduit::vk {
             const bind_layout_entry* le = nullptr;
             if (i < layout->entries.size() && layout->entries[i].binding == e.binding)
                 le = &layout->entries[i];
-            for (size_t j = 0; !le && j < layout->entries.size(); j++)
-                if (layout->entries[j].binding == e.binding)
-                    le = &layout->entries[j];
+            if (!le) {
+                const size_t at = layout->lookup.find(e.binding);
+                if (at != binding_lookup::missing)
+                    le = &layout->entries[at];
+            }
             if (!le) {
                 report_error("CreateBindGroup: binding " + std::to_string(e.binding) + " is not in the layout");
                 continue;
@@ -1281,7 +1300,8 @@ namespace conduit::vk {
             }
             writes[write_count++] = w;
         }
-        fn_.vkUpdateDescriptorSets(device_, write_count, writes, 0, nullptr);
+        if (write_count)
+            fn_.vkUpdateDescriptorSets(device_, write_count, writes, 0, nullptr);
         live_groups_++;
 
         bind_group_handle h = bind_groups_.alloc(std::move(rec));
@@ -1878,6 +1898,7 @@ namespace conduit::vk {
 
     void device::submit(conduit::queue_type queue_type, const submit_desc& desc) {
         queue_info& q = queues_[static_cast<size_t>(queue_type)];
+        list_counters total;
         thread_local std::vector<VkCommandBuffer> cmds;
         thread_local std::vector<timeline_op> waits, signals;
         cmds.clear();
@@ -1888,10 +1909,11 @@ namespace conduit::vk {
             if (vk_list->open_labels() != 0)
                 report_error("command list submitted with an open debug label");
             vk_list->end();
-            counters_.add(vk_list->counters());
+            total += vk_list->counters();
             cmds.push_back(vk_list->cmd());
         }
 
+        counters_.add(total);
         for (const fence_op& w : desc.waits)
             if (fence_rec* f = fences_.get(w.fence))
                 waits.push_back({f->timeline.get(), w.value});
@@ -2396,9 +2418,9 @@ namespace conduit::vk {
                 }
                 // pools past the one in use were not touched since their last reset
                 thread_pools::frame_descriptors& fd = tp->descriptors[s];
-                for (size_t i = 0; i < fd.pools.size() && i <= fd.used; i++)
+                for (size_t i = 0; i < fd.touched; i++)
                     fn_.vkResetDescriptorPool(device_, fd.pools[i], 0);
-                fd.used = 0;
+                fd.used = fd.touched = 0;
                 for (bind_group_handle g : fd.groups)
                     if (bind_groups_.free(g))
                         live_groups_--;
@@ -2436,7 +2458,7 @@ namespace conduit::vk {
                 report_error("frame wait did not complete");
         }
         reset_slot(slot_);
-        retire_.collect(completed());
+        retire_.collect_if_pending([this] { return completed(); });
     }
 
     void device::end_frame() {
@@ -2444,7 +2466,7 @@ namespace conduit::vk {
             slot_serials_[slot_][i] = queues_[i].serial.load();
         in_frame_ = false;
         retire_.seal(slot_serials_[slot_]);
-        retire_.collect(completed());
+        retire_.collect_if_pending([this] { return completed(); });
     }
 
     void device::wait_idle() {
@@ -2455,7 +2477,7 @@ namespace conduit::vk {
                 now[i] = queues_[i].serial.load();
             retire_.seal(now);
         }
-        retire_.collect(completed());
+        retire_.collect_if_pending([this] { return completed(); });
     }
 
     memory_budget device::query_memory_budget() {
@@ -2485,15 +2507,24 @@ namespace conduit::vk {
     }
 
     std::vector<uint8_t> device::serialize_pipeline_cache() {
-        size_t size = 0;
-        if (!pipeline_cache_ || fn_.vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) != VK_SUCCESS ||
-            !size)
+        if (!pipeline_cache_)
             return {};
-        std::vector<uint8_t> data(size);
-        if (fn_.vkGetPipelineCacheData(device_, pipeline_cache_, &size, data.data()) != VK_SUCCESS)
-            return {};
-        data.resize(size);
-        return data;
+        // Async compilation may enlarge the cache between size query and retrieval.
+        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+            size_t size = 0;
+            if (fn_.vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) != VK_SUCCESS ||
+                !size || size > (128u << 20))
+                return {};
+            std::vector<uint8_t> data(size);
+            const VkResult result = fn_.vkGetPipelineCacheData(device_, pipeline_cache_, &size, data.data());
+            if (result == VK_SUCCESS) {
+                data.resize(size);
+                return data;
+            }
+            if (result != VK_INCOMPLETE)
+                break;
+        }
+        return {};
     }
 
     std::string device::debug_report() {

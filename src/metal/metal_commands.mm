@@ -1,3 +1,4 @@
+#include <conduit/submission.hpp>
 #include "metal/metal_internal.hpp"
 
 #include <algorithm>
@@ -401,6 +402,7 @@ namespace conduit::metal {
         bound_pipeline_ = nullptr;
         pipeline_dirty_ = true;
         dirty_sets_ = 0xF;
+        vertex_dirty_ = 0xFF;
     }
 
     void cmd_list::set_bind_group(uint32_t set, bind_group_handle group, std::span<const uint32_t> dynamic_offsets) {
@@ -470,6 +472,8 @@ namespace conduit::metal {
         if (slot >= max_vertex_streams)
             return;
         vertex_slot& v = vertex_[slot];
+        if (v.buffer == buffer && v.offset == offset)
+            return;
         if (v.buffer != buffer) {
             v.buffer = buffer;
             v.native = nil;
@@ -721,12 +725,15 @@ namespace conduit::metal {
     }
 
     void cmd_list::draw_indexed_indirect(buffer_handle args, uint64_t offset, uint32_t max_draws, uint32_t stride) {
+        if (!max_draws)
+            return;
+        stride = indexed_draw_stride(stride);
         const pipeline* p = prepare_draw();
         if (!p)
             return;
         buffer* a = device_.buffers_.get(args);
         buffer* ib = device_.buffers_.get(index_buffer_);
-        if (!a || !ib) {
+        if (!a || !ib || !valid_indexed_draw_range(a->desc, {args, offset, max_draws, stride})) {
             device_.report_error("DrawIndexedIndirect: bad buffer");
             return;
         }

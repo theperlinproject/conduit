@@ -41,6 +41,17 @@ namespace conduit {
             scan_valid_ = false;
         }
 
+        template<class Query> void collect_if_pending(Query&& query) {
+            {
+                std::lock_guard lock(mutex_);
+                if (items_.empty())
+                    return;
+            }
+            // Query outside the queue lock. Work sealed after the empty check
+            // will be handled on the next poll, just as with an ordinary poll.
+            collect(query());
+        }
+
         void collect(const queue_serials& completed) {
             std::list<batch> running;
             {
@@ -52,15 +63,20 @@ namespace conduit {
                     return;
                 last_completed_ = completed;
                 scan_valid_ = true;
-                // Do not stop at the first unfinished batch: push() can supply unrelated, nonmonotonic serials
-                // from different queues. A ready batch must never wait behind an unfinished one.
+                // Normal frame retirement has componentwise nondecreasing serials.
+                // Only use the prefix fast path while that invariant holds; arbitrary
+                // push() sequences still scan every batch in insertion order.
                 for (auto it = items_.begin(); it != items_.end();) {
                     auto current = it++;
                     if (covered(current->serials, completed)) {
                         pending_ -= current->releases.size();
                         running.splice(running.end(), items_, current);
+                    } else if (monotone_) {
+                        break;
                     }
                 }
+                if (items_.empty())
+                    monotone_ = true;
             }
             invoke(running);
             recycle(running);
@@ -75,6 +91,7 @@ namespace conduit {
                 open.swap(open_);
                 pending_ = 0;
                 scan_valid_ = false;
+                monotone_ = true;
             }
             invoke(all);
             for (auto& release : open)
@@ -96,6 +113,8 @@ namespace conduit {
 
         // mutex_ is held by the caller. Recycled batches contain no callbacks, only reusable storage.
         void append_batch(const queue_serials& serials) {
+            if (monotone_ && !items_.empty() && !covered(items_.back().serials, serials))
+                monotone_ = false;
             if (spare_.empty())
                 items_.emplace_back();
             else
@@ -142,5 +161,6 @@ namespace conduit {
         size_t pending_ = 0;
         queue_serials last_completed_{};
         bool scan_valid_ = false;
+        bool monotone_ = true;
     };
 }

@@ -1,3 +1,4 @@
+#include <conduit/submission.hpp>
 #include "common/reusable_scratch.hpp"
 #include "gles/gles_internal.hpp"
 #include "gles/webgl_buffer_policy.hpp"
@@ -178,7 +179,9 @@ namespace conduit::gles {
 
     // ---------------------------------------------------------------- recording
 
-    void cmd_list::begin() {
+    void cmd_list::begin(queue_type queue) {
+        queue_ = queue;
+        last_op_ = UINT16_MAX;
         if (stream_.capacity() == 0)
             stream_ = device_.take_stream();
         stream_.clear();
@@ -186,6 +189,7 @@ namespace conduit::gles {
     }
 
     void cmd_list::barrier(std::span<const texture_barrier> textures, std::span<const buffer_barrier> buffers) {
+        last_op_ = UINT16_MAX;
         counters_.barriers += textures.size() + buffers.size();
         if (!device_.features().compute && !device_.features().storage_images)
             return;
@@ -296,6 +300,27 @@ namespace conduit::gles {
     }
 
     void cmd_list::draw_indexed_indirect(buffer_handle args, uint64_t offset, uint32_t max_draws, uint32_t stride) {
+        if (!max_draws)
+            return;
+        stride = indexed_draw_stride(stride);
+        const auto* desc = device_.get_desc(args);
+        if (!desc || !valid_indexed_draw_range(*desc, {args, offset, max_draws, stride}) || stride > INT32_MAX) {
+            device_.report_error("DrawIndexedIndirect: invalid range");
+            return;
+        }
+        // Consecutive draw records imply that no state (or barrier/debug boundary) changed.
+        if (last_op_ == op_draw_indexed_indirect && device_.options_.merge_adjacent_indirect_draws &&
+            device_.features().multi_draw_indirect &&
+            stream_.patch_tail<p_indirect>([&](p_indirect& previous) {
+                indexed_draw_range run{previous.args, previous.offset, previous.max_draws, previous.stride};
+                if (!merge_indexed_draw_ranges(run, {args, offset, max_draws, stride}, INT32_MAX))
+                    return false;
+                previous.max_draws = run.count;
+                return true;
+            })) {
+            counters_.indirect++;
+            return;
+        }
         counters_.indirect++;
         emit(op_draw_indexed_indirect, p_indirect{args, offset, max_draws, stride});
     }
@@ -346,6 +371,14 @@ namespace conduit::gles {
             cache_.array_buffer = ~0u;
         if (cache_.element_buffer == gl)
             cache_.element_buffer = ~0u;
+        if (cache_.copy_read_buffer == gl)
+            cache_.copy_read_buffer = ~0u;
+        if (cache_.copy_write_buffer == gl)
+            cache_.copy_write_buffer = ~0u;
+        if (cache_.draw_indirect_buffer == gl)
+            cache_.draw_indirect_buffer = ~0u;
+        if (cache_.dispatch_indirect_buffer == gl)
+            cache_.dispatch_indirect_buffer = ~0u;
         for (range_binding& r : cache_.uniform_ranges)
             if (r.buffer == gl)
                 r = range_binding{};
@@ -361,24 +394,30 @@ namespace conduit::gles {
         gl_.glPixelStorei(GL_PACK_ALIGNMENT, 1);
     }
 
-    uint64_t device::push_alloc(uint32_t bytes) {
+    device::push_range device::push_alloc(uint64_t bytes) {
         const uint64_t alignment = std::max<uint64_t>(caps_.limits.uniform_buffer_alignment, 16);
-        uint64_t pos = align_up(push_ring_pos_, alignment);
-        if (pos + bytes > push_ring_size_) {
-            // a fresh store: what is still queued keeps reading the old one
-            gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, push_ring_);
-            gl_.glBufferData(GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(push_ring_size_), nullptr, GL_STREAM_DRAW);
-            pos = 0;
+        const auto slot = push_pages_.allocate(bytes, alignment);
+        if (slot.page >= push_buffers_.size()) {
+            push_buffers_.resize(slot.page + 1);
+            gl_.glGenBuffers(1, &push_buffers_[slot.page]);
         }
-        push_ring_pos_ = pos + bytes;
-        return pos;
+        const GLuint buffer = push_buffers_[slot.page];
+        if (slot.reset_store) {
+            // The planner only replaces pages unused by this replay. Earlier
+            // queued draws retain their old store through GL buffer orphaning.
+            bind_transfer_buffer(GL_COPY_WRITE_BUFFER, buffer);
+            gl_.glBufferData(GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(slot.capacity), nullptr, GL_STREAM_DRAW);
+        }
+        return {buffer, slot.offset};
     }
 
     const framebuffer* device::framebuffer_for(const std::array<uint64_t, max_color_targets + 1>& key,
                                                const rendering_desc& desc, bool) {
+        if (last_framebuffer_ && last_framebuffer_->key == key)
+            return last_framebuffer_;
         const auto found = framebuffers_.find(key);
         if (found != framebuffers_.end())
-            return &found->second;
+            return last_framebuffer_ = &found->second;
 
         framebuffer fb;
         fb.key = key;
@@ -425,7 +464,7 @@ namespace conduit::gles {
                 std::snprintf(text, sizeof(text), "%X", status);
                 return std::string(text);
             }() + "): the attachments' formats or sizes do not go together");
-        return &framebuffers_.emplace(key, fb).first->second;
+        return last_framebuffer_ = &framebuffers_.emplace(key, fb).first->second;
     }
 
     void device::present_texture(texture_handle handle, gl_surface& surface, present_mode mode) {
@@ -462,7 +501,7 @@ namespace conduit::gles {
         public:
             explicit replayer(device& d) : dev_(d), gl_(d.gl()), cache_(d.cache()) {}
 
-            void run(const std::vector<uint8_t>& stream) {
+            void run(const detail::command_bytes& stream) {
                 size_t at = 0;
                 while (at + 8 <= stream.size()) {
                     uint16_t code;
@@ -542,7 +581,8 @@ namespace conduit::gles {
                 }
                 case op_push_constants: {
                     const auto a = take<p_push>(p, bytes);
-                    if (a.offset + a.bytes <= push_.size()) {
+                    if (a.offset <= push_.size() && a.bytes <= push_.size() - a.offset &&
+                        a.bytes && std::memcmp(push_.data() + a.offset, p + bytes, a.bytes) != 0) {
                         std::memcpy(push_.data() + a.offset, p + bytes, a.bytes);
                         push_dirty_ = true;
                     }
@@ -557,16 +597,22 @@ namespace conduit::gles {
                 case op_vertex_buffer: {
                     const auto a = take<p_vertex>(p, bytes);
                     // the arrays are only specified again when the next draw cannot reach the new offset
-                    if (a.slot < vertex_.size())
-                        vertex_[a.slot] = {a.buffer, a.offset};
+                    if (a.slot < vertex_.size()) {
+                        vertex_slot& slot = vertex_[a.slot];
+                        if (slot.buffer != a.buffer || !slot.resolved)
+                            slot.resolved = dev_.buffer_of(a.buffer);
+                        slot.buffer = a.buffer;
+                        slot.offset = a.offset;
+                    }
                     break;
                 }
                 case op_index_buffer: {
                     const auto a = take<p_index>(p, bytes);
+                    if (index_ != a.buffer || !index_resolved_)
+                        index_resolved_ = dev_.buffer_of(a.buffer);
                     index_ = a.buffer;
                     index_type_ = a.type;
                     index_offset_ = a.offset;
-                    index_dirty_ = true;
                     break;
                 }
                 case op_stencil_reference:
@@ -592,7 +638,7 @@ namespace conduit::gles {
                     const auto a = take<p_dispatch_indirect>(p, bytes);
                     const buffer* b = dev_.buffer_of(a.args);
                     if (b && b->gl && prepare_dispatch() && gl_.glDispatchComputeIndirect) {
-                        gl_.glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, b->gl);
+                        dev_.bind_transfer_buffer(GL_DISPATCH_INDIRECT_BUFFER, b->gl);
                         gl_.glDispatchComputeIndirect(static_cast<GLintptr>(a.offset));
                     }
                     break;
@@ -617,9 +663,10 @@ namespace conduit::gles {
                     dev_.resync();
                     pipeline_dirty_ = true;
                     attribs_dirty_ = true;
-                    index_dirty_ = true;
                     sets_dirty_ = 0xF;
                     samplers_dirty_ = true;
+                    push_dirty_ = true;
+                    stencil_dirty_ = true;
                     if (in_pass_)
                         rebind_pass();
                     break;
@@ -654,7 +701,7 @@ namespace conduit::gles {
                 if (!s->shadow.empty() && s->desc.memory != memory_class::readback) {
                     // the shadow is what the application wrote: it needs no flush to be copied
                     if (d->gl) {
-                        gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, d->gl);
+                        dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, d->gl);
                         gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(a.dst_offset),
                                             static_cast<GLsizeiptr>(size), s->shadow.data() + a.src_offset);
                     }
@@ -670,8 +717,8 @@ namespace conduit::gles {
                         static thread_local detail::reusable_scratch<uint8_t> cross_class_scratch;
                         constexpr uint64_t block = 1u << 20;
                         auto temp = cross_class_scratch.acquire(static_cast<size_t>(std::min(size, block)));
-                        gl_.glBindBuffer(GL_COPY_READ_BUFFER, s->gl);
-                        gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, d->gl);
+                        dev_.bind_transfer_buffer(GL_COPY_READ_BUFFER, s->gl);
+                        dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, d->gl);
                         for (uint64_t pos = 0; pos < size; pos += block) {
                             const auto count = static_cast<int>(std::min(block, size - pos));
                             conduit_webgl_read_buffer(static_cast<int>(a.src_offset + pos), count, temp.data());
@@ -687,8 +734,8 @@ namespace conduit::gles {
                         return;
                     }
 #endif
-                    gl_.glBindBuffer(GL_COPY_READ_BUFFER, s->gl);
-                    gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, d->gl);
+                    dev_.bind_transfer_buffer(GL_COPY_READ_BUFFER, s->gl);
+                    dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, d->gl);
                     gl_.glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
                                             static_cast<GLintptr>(a.src_offset), static_cast<GLintptr>(a.dst_offset),
                                             static_cast<GLsizeiptr>(size));
@@ -696,7 +743,7 @@ namespace conduit::gles {
                 }
                 if (!d->gl && !d->shadow.empty() && s->gl) {
 #ifdef __EMSCRIPTEN__
-                    gl_.glBindBuffer(GL_COPY_READ_BUFFER, s->gl);
+                    dev_.bind_transfer_buffer(GL_COPY_READ_BUFFER, s->gl);
                     conduit_webgl_read_buffer(static_cast<int>(a.src_offset), static_cast<int>(size),
                                                d->shadow.data() + a.dst_offset);
                     if (gl_.glGetError() != GL_NO_ERROR)
@@ -708,7 +755,7 @@ namespace conduit::gles {
                         dev_.report_once("copying a GPU buffer into a readback buffer needs buffer mapping");
                         return;
                     }
-                    gl_.glBindBuffer(GL_COPY_READ_BUFFER, s->gl);
+                    dev_.bind_transfer_buffer(GL_COPY_READ_BUFFER, s->gl);
                     void* mapped = gl_.glMapBufferRange(GL_COPY_READ_BUFFER, static_cast<GLintptr>(a.src_offset),
                                                         static_cast<GLsizeiptr>(size), GL_MAP_READ_BIT);
                     if (mapped) {
@@ -730,7 +777,7 @@ namespace conduit::gles {
                 auto words = fill_scratch.acquire(static_cast<size_t>(size / 4));
                 std::fill_n(words.data(), words.size(), a.value);
                 if (b->gl) {
-                    gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, b->gl);
+                    dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, b->gl);
                     gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(offset),
                                         static_cast<GLsizeiptr>(size), words.data());
                 }
@@ -750,7 +797,7 @@ namespace conduit::gles {
                 auto zeros = zero_scratch.acquire(static_cast<size_t>(size));
                 std::memset(zeros.data(), 0, zeros.size());
                 if (b->gl) {
-                    gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, b->gl);
+                    dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, b->gl);
                     gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(a.offset),
                                         static_cast<GLsizeiptr>(size), zeros.data());
                 }
@@ -1298,20 +1345,25 @@ namespace conduit::gles {
             // ------------------------------------------------ pipeline state
 
             void set_pipeline(pipeline_handle handle) {
+                if (pipeline_ && pipeline_handle_ == handle)
+                    return;
                 const pipeline* p = dev_.pipeline_of(handle);
                 if (!p) {
                     dev_.report_error("set_pipeline: the pipeline is gone");
                     pipeline_ = nullptr;
+                    layout_ = nullptr;
                     return;
                 }
                 if (p == pipeline_)
                     return;
                 const pipeline* previous = pipeline_;
                 pipeline_ = p;
+                pipeline_handle_ = handle;
                 pipeline_dirty_ = true;
                 attribs_dirty_ = true;
                 samplers_dirty_ = true;
                 if (!previous || !(previous->layout == p->layout)) {
+                    layout_ = dev_.pipeline_layout_of(p->layout);
                     sets_dirty_ = 0xF;
                     push_dirty_ = true;
                 }
@@ -1435,8 +1487,10 @@ namespace conduit::gles {
                     return;
                 bound& b = sets_[a.set];
                 // a new dynamic offset leaves the textures where they are
-                if (!(b.group == a.group))
+                if (!(b.group == a.group)) {
                     samplers_dirty_ = true;
+                    b.resolved = dev_.group_of(a.group);
+                }
                 b.group = a.group;
                 b.offset_count = std::min<uint32_t>(a.count, max_dynamic_offsets);
                 for (uint32_t i = 0; i < b.offset_count; i++)
@@ -1446,14 +1500,12 @@ namespace conduit::gles {
 
             void bind_buffers(uint32_t set, const pipeline_layout& layout) {
                 const bound& b = sets_[set];
-                const bind_group* g = dev_.group_of(b.group);
+                const bind_group* g = b.resolved;
                 if (!g)
                     return;
                 const std::vector<layout_slot>& slots = layout.sets[set];
-                for (uint32_t binding = 0; binding < slots.size(); binding++) {
+                for (uint32_t binding : layout.resource_bindings[set]) {
                     const layout_slot& slot = slots[binding];
-                    if (!slot.present)
-                        continue;
                     const bind_group_entry* e = g->find(binding);
                     if (!e)
                         continue;
@@ -1519,22 +1571,23 @@ namespace conduit::gles {
                 GLintptr at = static_cast<GLintptr>(offset);
                 if (offset % alignment != 0) {
                     // an offset GL cannot bind at: bind a copy
-                    const uint64_t slot = dev_.push_alloc(static_cast<uint32_t>(align_up(size, 16)));
-                    gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, dev_.push_ring());
+                    const auto range = dev_.push_alloc(align_up(size, 16));
+                    const uint64_t slot = range.offset;
+                    dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, range.buffer);
                     if (from_shadow) {
                         gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(slot),
                                             static_cast<GLsizeiptr>(size), buf.shadow.data() + offset);
                     } else {
-                        gl_.glBindBuffer(GL_COPY_READ_BUFFER, buf.gl);
+                        dev_.bind_transfer_buffer(GL_COPY_READ_BUFFER, buf.gl);
                         gl_.glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
                                                 static_cast<GLintptr>(offset), static_cast<GLintptr>(slot),
                                                 static_cast<GLsizeiptr>(size));
                     }
-                    source = dev_.push_ring();
+                    source = range.buffer;
                     at = static_cast<GLintptr>(slot);
                 } else if (from_shadow) {
                     // what the application wrote is in the shadow: constant data is small, so it goes up every time
-                    gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, buf.gl);
+                    dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, buf.gl);
                     gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, at, static_cast<GLsizeiptr>(size),
                                         buf.shadow.data() + offset);
                 }
@@ -1566,7 +1619,7 @@ namespace conduit::gles {
 
             void bind_samplers() {
                 for (const combined_sampler& c : pipeline_->samplers) {
-                    const bind_group* g = dev_.group_of(sets_[c.set].group);
+                    const bind_group* g = sets_[c.set].resolved;
                     const bind_group_entry* te = g ? g->find(c.binding) : nullptr;
                     texture* t = te ? dev_.texture_of(te->texture.texture) : nullptr;
                     if (!t || t->renderbuffer) {
@@ -1592,7 +1645,7 @@ namespace conduit::gles {
                     }
                     const sampler* s = nullptr;
                     if (!c.dummy_sampler) {
-                        const bind_group* sg = dev_.group_of(sets_[c.sampler_set].group);
+                        const bind_group* sg = sets_[c.sampler_set].resolved;
                         const bind_group_entry* se = sg ? sg->find(c.sampler_binding) : nullptr;
                         s = se ? dev_.sampler_of(se->sampler) : nullptr;
                     }
@@ -1605,12 +1658,12 @@ namespace conduit::gles {
             }
 
             bool bind_resources() {
-                const pipeline_layout* layout = dev_.pipeline_layout_of(pipeline_->layout);
+                const pipeline_layout* layout = layout_;
                 if (!layout)
                     return false;
                 if (sets_dirty_) {
                     for (uint32_t s = 0; s < max_bind_groups; s++)
-                        if ((sets_dirty_ & (1u << s)) && !layout->sets[s].empty())
+                        if ((sets_dirty_ & (1u << s)) && !layout->resource_bindings[s].empty())
                             bind_buffers(s, *layout);
                     sets_dirty_ = 0;
                 }
@@ -1620,11 +1673,12 @@ namespace conduit::gles {
                 }
                 if (push_dirty_ && layout->push_slot != ~0u) {
                     const uint32_t bytes = static_cast<uint32_t>(align_up(std::max(layout->push_bytes, 16u), 16));
-                    const uint64_t at = dev_.push_alloc(bytes);
-                    gl_.glBindBuffer(GL_COPY_WRITE_BUFFER, dev_.push_ring());
+                    const auto range = dev_.push_alloc(bytes);
+                    const uint64_t at = range.offset;
+                    dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, range.buffer);
                     gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(at), static_cast<GLsizeiptr>(bytes),
                                         push_.data());
-                    bind_uniform_range(layout->push_slot, dev_.push_ring(), static_cast<GLintptr>(at),
+                    bind_uniform_range(layout->push_slot, range.buffer, static_cast<GLintptr>(at),
                                        static_cast<GLsizeiptr>(bytes));
                     push_dirty_ = false;
                 }
@@ -1639,7 +1693,7 @@ namespace conduit::gles {
                 bool dropped = false;
                 for (uint32_t i = 0; i < pipeline_->attribute_count; i++) {
                     const vertex_attribute_gl& a = pipeline_->attributes[i];
-                    const buffer* b = dev_.buffer_of(vertex_[a.stream].buffer);
+                    const buffer* b = vertex_[a.stream].resolved;
                     if (!b || !b->gl || a.location >= c.attribs.size())
                         continue;
                     const vertex_stream_desc& stream = pipeline_->streams[a.stream];
@@ -1687,12 +1741,11 @@ namespace conduit::gles {
                         s.divisor = divisor;
                     }
                 }
-                const uint32_t stale = c.enabled_attribs & ~used;
-                for (uint32_t l = 0; l < c.attribs.size(); l++)
-                    if (stale & (1u << l)) {
-                        gl_.glDisableVertexAttribArray(l);
-                        c.enabled_attribs &= ~(1u << l);
-                    }
+                for (uint32_t stale = c.enabled_attribs & ~used; stale; stale &= stale - 1) {
+                    const uint32_t l = static_cast<uint32_t>(std::countr_zero(stale));
+                    gl_.glDisableVertexAttribArray(l);
+                    c.enabled_attribs &= ~(1u << l);
+                }
                 applied_vertex_ = vertex_;
                 applied_base_vertex_ = base_vertex;
                 applied_base_instance_ = base_instance;
@@ -1807,7 +1860,7 @@ namespace conduit::gles {
             }
 
             bool bind_index_buffer() {
-                const buffer* b = dev_.buffer_of(index_);
+                const buffer* b = index_resolved_;
                 if (!b || !b->gl) {
                     dev_.report_once("an indexed draw was recorded without an index buffer");
                     return false;
@@ -1818,10 +1871,9 @@ namespace conduit::gles {
                     return false;
                 }
 #endif
-                if (index_dirty_ || cache_.element_buffer != b->gl) {
+                if (cache_.element_buffer != b->gl) {
                     gl_.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b->gl);
                     cache_.element_buffer = b->gl;
-                    index_dirty_ = false;
                 }
                 return true;
             }
@@ -1857,12 +1909,19 @@ namespace conduit::gles {
                 int64_t shift = 0;
                 if (!args || !args->gl || !prepare_draw(0, 0, shift_by::none, 0, shift) || !bind_index_buffer())
                     return;
-                gl_.glBindBuffer(GL_DRAW_INDIRECT_BUFFER, args->gl);
+                dev_.bind_transfer_buffer(GL_DRAW_INDIRECT_BUFFER, args->gl);
                 const GLenum type = index_type_ == index_type::u32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
                 const uint32_t stride = a.stride ? a.stride : sizeof(draw_indexed_indirect_command);
                 if (dev_.features().multi_draw_indirect) {
-                    gl_.glMultiDrawElementsIndirect(pipeline_->topology, type, gl_offset(a.offset),
-                                                    static_cast<GLsizei>(a.max_draws), static_cast<GLsizei>(stride));
+                    uint64_t offset = a.offset;
+                    for (uint32_t remaining = a.max_draws; remaining;) {
+                        const uint32_t n = std::min(remaining, static_cast<uint32_t>(INT32_MAX));
+                        gl_.glMultiDrawElementsIndirect(pipeline_->topology, type, gl_offset(offset),
+                                                       static_cast<GLsizei>(n), static_cast<GLsizei>(stride));
+                        remaining -= n;
+                        if (remaining)
+                            offset += static_cast<uint64_t>(n) * stride;
+                    }
                     return;
                 }
                 // one draw per call: core ES has no multi draw indirect
@@ -1885,19 +1944,25 @@ namespace conduit::gles {
 
             struct bound {
                 bind_group_handle group;
+                const bind_group* resolved = nullptr;
                 std::array<uint32_t, max_dynamic_offsets> offsets{};
                 uint32_t offset_count = 0;
             };
             struct vertex_slot {
                 buffer_handle buffer;
                 uint64_t offset = 0;
+                const gles::buffer* resolved = nullptr;
             };
 
             device& dev_;
             const gl_api& gl_;
             gl_cache& cache_;
 
+            // All pointers are scoped to one replay stream. Resource destruction
+            // is queued on this same GL worker and cannot run during the stream.
             const pipeline* pipeline_ = nullptr;
+            const pipeline_layout* layout_ = nullptr;
+            pipeline_handle pipeline_handle_;
             bool pipeline_dirty_ = true;
             std::array<bound, max_bind_groups> sets_{};
             uint32_t sets_dirty_ = 0xF;
@@ -1910,9 +1975,9 @@ namespace conduit::gles {
             bool attribs_dirty_ = true;
             int64_t applied_base_vertex_ = 0, applied_base_instance_ = 0;
             buffer_handle index_;
+            const buffer* index_resolved_ = nullptr;
             index_type index_type_ = index_type::u32;
             uint64_t index_offset_ = 0;
-            bool index_dirty_ = true;
             uint32_t stencil_ref_ = 0;
             bool stencil_dirty_ = true;
             viewport viewport_;
@@ -1926,7 +1991,8 @@ namespace conduit::gles {
         };
     }
 
-    void device::replay(const std::vector<uint8_t>& stream) {
+    void device::replay(const detail::command_bytes& stream) {
+        push_pages_.begin_stream();
         replayer r(*this);
         r.run(stream);
     }

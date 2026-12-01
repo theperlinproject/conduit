@@ -1,3 +1,4 @@
+#include <conduit/submission.hpp>
 #include "d3d11/d3d11_internal.hpp"
 
 #include <algorithm>
@@ -514,11 +515,15 @@ namespace conduit::d3d11 {
     void cmd_list::set_vertex_buffer(uint32_t slot, buffer_handle buffer, uint64_t offset) {
         if (slot >= max_vertex_streams)
             return;
+        if (vertex_[slot].buffer == buffer && vertex_[slot].offset == offset)
+            return;
         vertex_[slot] = {buffer, offset};
         vertex_dirty_ |= 1u << slot;
     }
 
     void cmd_list::set_index_buffer(buffer_handle buffer, index_type type, uint64_t offset) {
+        if (index_buffer_ == buffer && index_type_ == type && index_offset_ == offset)
+            return;
         index_buffer_ = buffer;
         index_type_ = type;
         index_offset_ = offset;
@@ -644,12 +649,7 @@ namespace conduit::d3d11 {
                         device_.report_error("draw: set " + std::to_string(s) + " is not bound");
                         return false;
                     }
-                    const bind_group_entry* e = nullptr;
-                    for (const bind_group_entry& candidate : group->entries)
-                        if (candidate.binding == slot.binding && candidate.array_index == 0) {
-                            e = &candidate;
-                            break;
-                        }
+                    const bind_group_entry* e = group->lookup.find(group->entries, slot.binding);
                     if (!e) {
                         device_.report_error("bind group lacks binding " + std::to_string(slot.binding));
                         return false;
@@ -861,11 +861,14 @@ namespace conduit::d3d11 {
     }
 
     void cmd_list::draw_indexed_indirect(buffer_handle args, uint64_t offset, uint32_t max_draws, uint32_t stride) {
+        if (!max_draws)
+            return;
+        stride = indexed_draw_stride(stride);
         if (!prepare_draw(-1))
             return;
         buffer* a = device_.buffers_.get(args);
         buffer* ib = device_.buffers_.get(index_buffer_);
-        if (!a || !ib) {
+        if (!a || !ib || !valid_indexed_draw_range(a->desc, {args, offset, max_draws, stride})) {
             device_.report_error("DrawIndexedIndirect: bad buffer");
             return;
         }

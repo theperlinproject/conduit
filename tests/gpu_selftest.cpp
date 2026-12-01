@@ -1,4 +1,5 @@
 #include <conduit/device.hpp>
+#include <conduit/submission.hpp>
 #include "common/util.hpp"
 
 #include <cstdio>
@@ -80,16 +81,21 @@ static void test_buffer_round_trip(device& dev) {
         p[i] = static_cast<uint8_t>(i * 13);
     dev.flush(up, 0, 1024);
 
+    const auto completion = dev.create_fence();
+    buffer_upload_batch uploads;
+    CHECK(uploads.add({mid, 0, up, 0, 512, state::copy_src}));
+    CHECK(uploads.add({mid, 512, up, 512, 512, state::copy_src}));
+    CHECK(uploads.copy_count() == 1);
+    CHECK(uploads.submit(dev, {completion, 1}));
+    CHECK(uploads.acquire(dev));
     command_list* cl = dev.acquire_command_list(queue_type::graphics);
-    cl->barrier(buffer_barrier{mid, state::undefined, state::copy_dst});
-    cl->copy_buffer(mid, 0, up, 0, 1024);
-    cl->barrier(buffer_barrier{mid, state::copy_dst, state::copy_src});
     cl->copy_buffer(rb, 0, mid, 0, 1024);
     dev.submit(queue_type::graphics, cl);
     dev.wait_idle();
     dev.invalidate(rb, 0, 1024);
     CHECK(std::memcmp(dev.map(rb), p, 1024) == 0);
     expect_no_errors(dev, "buffer round trip");
+    dev.destroy(completion);
     dev.destroy(up);
     dev.destroy(mid);
     dev.destroy(rb);
@@ -418,18 +424,31 @@ static void test_compute_indirect(device& dev) {
     cl->barrier(texture_barrier{s.target, state::undefined, state::color_target});
     const buffer_barrier zero[] = {{args, state::undefined, state::copy_dst},
                                    {counter, state::undefined, state::copy_dst}};
-    cl->barrier({}, zero);
-    cl->fill_buffer(args, 0, arg_bytes, 0);
-    cl->fill_buffer(counter, 0, 16, 0);
-    const buffer_barrier to_shader[] = {{args, state::copy_dst, state::shader_write},
-                                        {counter, state::copy_dst, state::shader_write}};
-    cl->barrier({}, to_shader);
-    cl->set_pipeline(cpipe);
-    cl->set_bind_group(0, cg, {});
-    cl->dispatch(1, 1, 1);
-    const buffer_barrier to_draw[] = {{args, state::shader_write, state::indirect_argument},
-                                      {counter, state::shader_write, state::indirect_argument}};
-    cl->barrier({}, to_draw);
+    const bool compact = dev.caps().features.multi_draw_indirect && dev.caps().features.draw_indirect_count &&
+                         dev.caps().limits.max_indirect_draw_count >= 8;
+    gpu_cull_job culling;
+    culling.draws = {args, 0, 8, sizeof(draw_indexed_indirect_command)};
+    culling.count_buffer = counter;
+    culling.mode = gpu_draw_mode::compact_count;
+    if (compact) {
+        cl->set_pipeline(cpipe);
+        cl->set_bind_group(0, cg, {});
+        CHECK(record_gpu_cull(dev, *cl, culling));
+    } else {
+        // This test shader compacts draws, so zero the unused slots for the legacy fixed-count fallback.
+        cl->barrier({}, zero);
+        cl->fill_buffer(args, 0, arg_bytes, 0);
+        cl->fill_buffer(counter, 0, 16, 0);
+        const buffer_barrier to_shader[] = {{args, state::copy_dst, state::shader_write},
+                                            {counter, state::copy_dst, state::shader_write}};
+        cl->barrier({}, to_shader);
+        cl->set_pipeline(cpipe);
+        cl->set_bind_group(0, cg, {});
+        cl->dispatch(1, 1, 1);
+        const buffer_barrier to_draw[] = {{args, state::shader_write, state::indirect_argument},
+                                          {counter, state::shader_write, state::indirect_argument}};
+        cl->barrier({}, to_draw);
+    }
     begin_pass(cl, s);
     cl->set_pipeline(s.pipe_front);
     cl->set_bind_group(0, s.group, offsets);
@@ -437,8 +456,8 @@ static void test_compute_indirect(device& dev) {
     cl->set_vertex_buffer(0, s.vertices);
     cl->set_vertex_buffer(1, s.instances);
     cl->set_index_buffer(s.indices, index_type::u16);
-    if (dev.caps().features.draw_indirect_count)
-        cl->draw_indexed_indirect_count(args, 0, counter, 0, 8, sizeof(draw_indexed_indirect_command));
+    if (compact)
+        CHECK(record_gpu_draws(dev, *cl, culling));
     else
         cl->draw_indexed_indirect(args, 0, 8, sizeof(draw_indexed_indirect_command));
     cl->end_rendering();
@@ -452,7 +471,7 @@ static void test_compute_indirect(device& dev) {
     }
     expect_no_errors(dev, "compute indirect");
     std::printf("  indirect path: %s\n",
-                dev.caps().features.draw_indirect_count ? "draw-indirect-count" : "multi-draw-indirect");
+                compact ? "draw-indirect-count" : "multi-draw-indirect");
 
     dev.destroy(cg);
     dev.destroy(args);
@@ -518,23 +537,27 @@ static void test_threaded_recording(device& dev) {
     constexpr int thread_count = 4;
     buffer_handle src = make_buffer(dev, 256, buffer_usage::copy_src, memory_class::upload, "t-src");
     std::memset(dev.map(src), 0x5A, 256);
+    dev.flush(src, 0, 256);
     buffer_handle dst[thread_count];
-    command_list* lists[thread_count];
     for (auto& i : dst)
         i = make_buffer(dev, 256, buffer_usage::copy_dst, memory_class::readback, "t-dst");
+    struct copy_context { buffer_handle dst, src; };
+    std::array<copy_context, thread_count> contexts;
+    std::array<recording_job, thread_count> jobs;
+    for (int i = 0; i < thread_count; ++i) {
+        contexts[i] = {dst[i], src};
+        jobs[i] = {[](command_list& list, void* data) noexcept {
+            const auto& c = *static_cast<copy_context*>(data);
+            list.barrier(buffer_barrier{c.dst, state::undefined, state::copy_dst});
+            list.copy_buffer(c.dst, 0, c.src, 0, 256);
+        }, &contexts[i]};
+    }
+    parallel_recorder recorder(3);
     dev.begin_frame();
-    std::vector<std::thread> threads;
-    threads.reserve(thread_count);
-    for (int i = 0; i < thread_count; i++)
-        threads.emplace_back([&, i] {
-            lists[i] = dev.acquire_command_list(queue_type::graphics);
-            lists[i]->barrier(buffer_barrier{dst[i], state::undefined, state::copy_dst});
-            lists[i]->copy_buffer(dst[i], 0, src, 0, 256);
-        });
-    for (auto& t : threads)
-        t.join();
+    // Destinations are independent and source is immutable, so validator order is immaterial.
+    const auto lists = recorder.record(dev, queue_type::graphics, jobs, true);
     submit_desc sd;
-    sd.lists = std::span<command_list* const>(lists, thread_count);
+    sd.lists = lists;
     dev.submit(queue_type::graphics, sd);
     dev.end_frame();
     dev.wait_idle();

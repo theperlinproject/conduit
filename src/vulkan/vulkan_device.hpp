@@ -1,6 +1,8 @@
 #pragma once
 #include <conduit/device.hpp>
+#include "common/command_state.hpp"
 #include "common/counters.hpp"
+#include "common/binding_lookup.hpp"
 #include "common/handle_pool.hpp"
 #include "common/retire_queue.hpp"
 #include "common/state_validator.hpp"
@@ -88,6 +90,7 @@ namespace conduit::vk {
     struct bind_layout_rec {
         VkDescriptorSetLayout layout = VK_NULL_HANDLE;
         std::vector<bind_layout_entry> entries;
+        binding_lookup lookup;
         uint32_t dynamic_count = 0;
     };
 
@@ -269,6 +272,7 @@ namespace conduit::vk {
         std::array<bind_group_handle, max_bind_groups> groups_{};
         std::array<std::array<uint32_t, max_dynamic_offsets>, max_bind_groups> dynamic_offsets_{};
         std::array<uint32_t, max_bind_groups> dynamic_counts_{};
+        std::array<detail::validation_stamp<bind_group_handle>, max_bind_groups> validated_groups_{};
         // the native set behind each bound group and which sets the bound layout uses, taken when they are
         // bound so a draw never looks a group or layout up again
         std::array<VkDescriptorSet, max_bind_groups> native_sets_{};
@@ -307,7 +311,7 @@ namespace conduit::vk {
         };
         struct frame_descriptors {
             std::vector<VkDescriptorPool> pools;
-            size_t used = 0;
+            size_t used = 0, touched = 0;
             std::vector<bind_group_handle> groups;
         };
         std::vector<std::array<per_queue, queue_count>> slots;

@@ -10,6 +10,15 @@ namespace conduit {
         uint64_t barriers = 0;
         uint64_t pipeline_binds = 0;
         uint64_t group_binds = 0;
+        list_counters& operator+=(const list_counters& rhs) noexcept {
+            draws += rhs.draws;
+            dispatches += rhs.dispatches;
+            indirect += rhs.indirect;
+            barriers += rhs.barriers;
+            pipeline_binds += rhs.pipeline_binds;
+            group_binds += rhs.group_binds;
+            return *this;
+        }
     };
 
     struct device_counters {

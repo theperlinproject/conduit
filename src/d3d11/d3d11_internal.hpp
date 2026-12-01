@@ -1,6 +1,7 @@
 #pragma once
 #include <conduit/device.hpp>
 #include "common/counters.hpp"
+#include "common/group_entry_lookup.hpp"
 #include "common/handle_pool.hpp"
 #include "common/shader_reflect.hpp"
 #include "common/util.hpp"
@@ -112,6 +113,7 @@ namespace conduit::d3d11 {
     struct bind_group {
         bind_layout_handle layout;
         std::vector<bind_group_entry> entries;
+        detail::group_entry_lookup lookup;
         // shader resource views of the sampled textures, made once here so binding takes no view lock; one per
         // entry, null where the entry is not a sampled texture
         struct texture_view {

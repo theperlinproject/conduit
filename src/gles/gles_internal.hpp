@@ -1,10 +1,14 @@
 #pragma once
+#include "common/program_binary_cache.hpp"
 #include <conduit/device.hpp>
 #include "common/counters.hpp"
+#include "common/command_bytes.hpp"
 #include "common/handle_pool.hpp"
 #include "common/snapshot_pool.hpp"
 #include "common/util.hpp"
+#include "common/upload_pages.hpp"
 #include "gles/gles_gl.hpp"
+#include "gles/gl_thread.hpp"
 #include "gles/gles_platform.hpp"
 
 #include <atomic>
@@ -31,98 +35,6 @@
 // stream anywhere and replayed there, and a frame's fence is signalled when its stream has been replayed. Where there
 // are no threads (Emscripten) the same calls run inline.
 namespace conduit::gles {
-    class gl_thread {
-    public:
-        gl_thread() = default;
-        gl_thread(const gl_thread&) = delete;
-        gl_thread& operator=(const gl_thread&) = delete;
-        ~gl_thread() { stop(); }
-
-        void start() {
-#ifndef __EMSCRIPTEN__
-            thread_ = std::thread([this] { run(); });
-            id_ = thread_.get_id();
-#endif
-        }
-
-        void stop() {
-#ifndef __EMSCRIPTEN__
-            if (!thread_.joinable())
-                return;
-            {
-                std::lock_guard lock(mutex_);
-                quit_ = true;
-            }
-            cv_.notify_all();
-            thread_.join();
-#endif
-        }
-
-        bool on_thread() const {
-#ifdef __EMSCRIPTEN__
-            return true;
-#else
-            return std::this_thread::get_id() == id_;
-#endif
-        }
-
-        // runs in order after everything posted before it
-        void post(std::function<void()> fn) {
-#ifdef __EMSCRIPTEN__
-            fn();
-#else
-            if (!thread_.joinable() || on_thread()) {
-                fn();
-                return;
-            }
-            {
-                std::lock_guard lock(mutex_);
-                queue_.push_back(std::move(fn));
-            }
-            cv_.notify_one();
-#endif
-        }
-
-        // runs in order and waits for the result
-        template <class F> auto call(F&& fn) -> std::invoke_result_t<F> {
-#ifdef __EMSCRIPTEN__
-            return fn();
-#else
-            using result = std::invoke_result_t<F>;
-            if (!thread_.joinable() || on_thread())
-                return fn();
-            auto task = std::make_shared<std::packaged_task<result()>>(std::forward<F>(fn));
-            std::future<result> future = task->get_future();
-            post([task] { (*task)(); });
-            return future.get();
-#endif
-        }
-
-    private:
-#ifndef __EMSCRIPTEN__
-        void run() {
-            for (;;) {
-                std::function<void()> job;
-                {
-                    std::unique_lock lock(mutex_);
-                    cv_.wait(lock, [this] { return quit_ || !queue_.empty(); });
-                    if (queue_.empty())
-                        return;
-                    job = std::move(queue_.front());
-                    queue_.pop_front();
-                }
-                job();
-            }
-        }
-
-        std::thread thread_;
-        std::thread::id id_;
-        std::mutex mutex_;
-        std::condition_variable cv_;
-        std::deque<std::function<void()>> queue_;
-        bool quit_ = false;
-#endif
-    };
 
     struct format_gl {
         GLenum internal = 0;
@@ -205,6 +117,8 @@ namespace conduit::gles {
     struct pipeline_layout {
         pipeline_layout_desc desc;
         std::array<std::vector<layout_slot>, max_bind_groups> sets;
+        // Only bindings requiring buffer/image work; sampled textures are handled separately.
+        std::array<std::vector<uint32_t>, max_bind_groups> resource_bindings;
         uint32_t uniform_blocks = 0;
         uint32_t storage_blocks = 0;
         uint32_t images = 0;
@@ -320,10 +234,10 @@ namespace conduit::gles {
         cmd_list(device& device, queue_type queue) : device_(device), queue_(queue) {}
 
         queue_type queue() const override { return queue_; }
-        void begin();
+        void begin(queue_type queue);
         // hands the recorded stream over and leaves the list empty
-        std::vector<uint8_t> take() {
-            std::vector<uint8_t> out;
+        detail::command_bytes take() {
+            detail::command_bytes out;
             out.swap(stream_);
             return out;
         }
@@ -380,21 +294,18 @@ namespace conduit::gles {
         // appended as is: growing with resize would zero every byte just before it is overwritten
         template <class T>
         void emit(uint16_t op, const T& payload, const void* extra = nullptr, size_t extra_bytes = 0) {
+            if (extra_bytes > UINT32_MAX)
+                throw std::length_error("conduit command payload too large");
             const stream_header header{op, 0, static_cast<uint32_t>(extra_bytes)};
-            const auto* h = reinterpret_cast<const uint8_t*>(&header);
-            const auto* p = reinterpret_cast<const uint8_t*>(&payload);
-            stream_.insert(stream_.end(), h, h + sizeof(header));
-            stream_.insert(stream_.end(), p, p + sizeof(T));
-            if (extra_bytes) {
-                const auto* e = static_cast<const uint8_t*>(extra);
-                stream_.insert(stream_.end(), e, e + extra_bytes);
-            }
+            stream_.append(header, payload, extra, extra_bytes);
+            last_op_ = op;
         }
         void emit_op(uint16_t op) { emit(op, no_payload{}); }
 
         device& device_;
         queue_type queue_;
-        std::vector<uint8_t> stream_;
+        detail::command_bytes stream_;
+        uint16_t last_op_ = UINT16_MAX;
         list_counters counters_;
     };
 
@@ -442,6 +353,8 @@ namespace conduit::gles {
         uint32_t enabled_attribs = 0;
         GLuint array_buffer = ~0u;
         GLuint element_buffer = ~0u;
+        GLuint copy_read_buffer = ~0u, copy_write_buffer = ~0u;
+        GLuint draw_indirect_buffer = ~0u, dispatch_indirect_buffer = ~0u;
         GLfloat depth_near = -1.0f, depth_far = -1.0f;
         int unpack_row = -1, pack_row = -1;
         std::array<range_binding, 32> uniform_ranges{};
@@ -462,6 +375,8 @@ namespace conduit::gles {
             attribs.fill(attrib_state{});
             enabled_attribs = 0;
             array_buffer = element_buffer = ~0u;
+            copy_read_buffer = copy_write_buffer = ~0u;
+            draw_indirect_buffer = dispatch_indirect_buffer = ~0u;
             depth_near = depth_far = -1.0f;
             unpack_row = pack_row = -1;
             uniform_ranges.fill(range_binding{});
@@ -530,6 +445,7 @@ namespace conduit::gles {
 
         memory_budget query_memory_budget() override;
         device_stats stats() const override;
+        std::vector<uint8_t> serialize_pipeline_cache() override;
         std::string debug_report() override;
         float timestamp_period_ns() const override { return 1.0f; }
 
@@ -557,13 +473,30 @@ namespace conduit::gles {
                                            const rendering_desc& desc, bool resolve_targets);
         GLuint scratch_framebuffer(bool read) const { return read ? scratch_read_ : scratch_draw_; }
         void bind_framebuffer(GLenum target, GLuint fbo);
-        // one slot of the ring that push constants are written into
-        GLuint push_ring() const { return push_ring_; }
-        uint64_t push_alloc(uint32_t bytes);
+        // Only for non-indexed transfer/indirect targets. Do not bypass the cache
+        // for these targets elsewhere, including allocation and map flushes.
+        void bind_transfer_buffer(GLenum target, GLuint buffer) {
+            GLuint* bound = nullptr;
+            switch (target) {
+            case GL_COPY_READ_BUFFER: bound = &cache_.copy_read_buffer; break;
+            case GL_COPY_WRITE_BUFFER: bound = &cache_.copy_write_buffer; break;
+            case GL_DRAW_INDIRECT_BUFFER: bound = &cache_.draw_indirect_buffer; break;
+            case GL_DISPATCH_INDIRECT_BUFFER: bound = &cache_.dispatch_indirect_buffer; break;
+            default: break;
+            }
+            if (bound && *bound == buffer)
+                return;
+            gl_.glBindBuffer(target, buffer);
+            if (bound)
+                *bound = buffer;
+        }
+        // A range in a transient uniform page, valid for the whole replay stream.
+        struct push_range { GLuint buffer; uint64_t offset; };
+        push_range push_alloc(uint64_t bytes);
         void present_texture(texture_handle texture, gl_surface& surface, present_mode mode);
-        void execute(const std::vector<std::vector<uint8_t>>& streams, const std::vector<fence_op>& waits,
+        void execute(const std::vector<detail::command_bytes>& streams, const std::vector<fence_op>& waits,
                      const std::vector<fence_op>& signals);
-        void replay(const std::vector<uint8_t>& stream);
+        void replay(const detail::command_bytes& stream);
         void apply_cache_reset() { cache_.reset(); }
         device_counters& counters() { return counters_; }
         void signal_now(fence_handle fence, uint64_t value);
@@ -623,9 +556,10 @@ namespace conduit::gles {
         GLuint vao_ = 0;
         GLuint default_sampler_ = 0;
         GLuint scratch_read_ = 0, scratch_draw_ = 0;
-        GLuint push_ring_ = 0;
-        uint64_t push_ring_size_ = 0, push_ring_pos_ = 0;
+        detail::upload_pages push_pages_;
+        std::vector<GLuint> push_buffers_;
         std::map<std::array<uint64_t, max_color_targets + 1>, framebuffer> framebuffers_;
+        const framebuffer* last_framebuffer_ = nullptr;
 
         // pipelines that differ only in fixed-function state share one program: its shaders are translated, compiled
         // and linked once. entries go when a shader or layout of the key is destroyed (handle generations wrap)
@@ -642,6 +576,7 @@ namespace conduit::gles {
             GLuint program = 0;
             std::vector<combined_sampler> samplers;
         };
+        detail::program_binary_cache binary_cache_; // GL thread only
         std::mutex program_mutex_;
         std::map<program_key, shared_program> programs_;
         std::unordered_map<GLuint, uint32_t> program_users_;
@@ -651,21 +586,21 @@ namespace conduit::gles {
         std::mutex list_mutex_;
         // replayed streams come back here with their capacity, so a list does not regrow its stream every frame
         std::mutex stream_pool_mutex_;
-        std::vector<std::vector<uint8_t>> stream_pool_;
+        std::vector<detail::command_bytes> stream_pool_;
         size_t stream_pool_bytes_ = 0;
         static constexpr size_t stream_pool_budget_ = 64u << 20;
 
     public:
-        std::vector<uint8_t> take_stream() {
+        detail::command_bytes take_stream() {
             std::lock_guard lock(stream_pool_mutex_);
             if (stream_pool_.empty())
                 return {};
-            std::vector<uint8_t> out = std::move(stream_pool_.back());
+            detail::command_bytes out = std::move(stream_pool_.back());
             stream_pool_.pop_back();
             stream_pool_bytes_ -= out.capacity();
             return out;
         }
-        void recycle_streams(std::vector<std::vector<uint8_t>>& streams) {
+        void recycle_streams(std::span<detail::command_bytes> streams) {
             std::lock_guard lock(stream_pool_mutex_);
             for (auto& s : streams)
                 if (stream_pool_.size() < 32 && s.capacity() <= stream_pool_budget_ - stream_pool_bytes_) {

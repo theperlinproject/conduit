@@ -91,6 +91,11 @@ namespace conduit {
         // everything gpu-driven rendering needs: compute writes indirect arguments and a gpu-side count
         // chooses how many run (multi draw indirect + draw indirect count + storage buffers in compute)
         bool gpu_driven = false;
+        // Basic GPU-written indexed indirect commands, even on backends without multi-draw/count.
+        bool indexed_indirect = false;
+        bool compute_dispatch = false;
+        // Queue fence waits can be scheduled on the GPU without a host wait.
+        bool gpu_queue_waits = false;
     };
 
     struct device_limits {
@@ -110,6 +115,7 @@ namespace conduit {
         uint64_t max_buffer_size = 1ull << 30;
         float max_anisotropy = 1.0f;
         float timestamp_period_ns = 1.0f;
+        uint32_t max_indirect_draw_count = UINT32_MAX;
     };
 
     struct device_caps {
@@ -148,6 +154,11 @@ namespace conduit {
         // Zero selects a host-aware default. Positive values explicitly bound
         // the number of simultaneous graphics pipeline compiles.
         uint32_t pipeline_threads = 0;
+        // Native GLES program-binary extraction costs time and memory on cold compile. Enable when
+        // persisting the cache, or supply pipeline_cache_data to enable it automatically.
+        bool cache_gles_program_binaries = false;
+        // Only enable if shaders never depend on the per-native-call draw ID resetting to zero.
+        bool merge_adjacent_indirect_draws = false;
     };
 
     struct work_graph_desc {
