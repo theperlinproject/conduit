@@ -60,7 +60,7 @@ cmake --preset windows-uwp-x64
 cmake --build --preset windows-uwp-x64
 ```
 
-The separate `uwp` CI workflow compiles this target. When used by a CMake
+The `uwp` job in the existing CI workflow compiles this target. When used by a CMake
 application with `CMAKE_SYSTEM_NAME=WindowsStore`, it exports
 `CONDUIT_HAS_UWP=1`, selects DX12, and links the required OS import libraries.
 For this build, pass an ABI `IUnknown*` for a CoreWindow in

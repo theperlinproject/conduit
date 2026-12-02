@@ -35,7 +35,7 @@ of dedicated VRAM; host and GPU allocations may share the same physical RAM.
 ## Building and validation
 
 Use `cmake --preset windows-uwp-x64` in a UWP x64 developer prompt, optionally
-specifying `-DCMAKE_SYSTEM_VERSION=<installed SDK>`. The `uwp` CI workflow
+specifying `-DCMAKE_SYSTEM_VERSION=<installed SDK>`. The `uwp` job in the existing CI workflow
 compiles Conduit separately. It produces a library, not a standalone AppX.
 Perlin provides the application lifecycle, input, audio, networking, app manifest,
 packaging and signing. It links this library like any other Conduit target.
