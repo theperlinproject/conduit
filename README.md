@@ -45,8 +45,27 @@ Other options:
 | `CONDUIT_BUILD_TESTS`        | top level only | tests                                        |
 | `CONDUIT_INSTALL`            | top level only | install and package config                   |
 
-Every backend loads its driver at run time. If a loader or driver is missing, `create_instance` returns null instead of
-failing to start.
+Desktop backends load their drivers at run time. If a loader or driver is missing, `create_instance` returns null instead of
+failing to start. WindowsStore uses native OS imports instead of dynamic desktop loaders.
+
+## Xbox Dev Mode / WindowsStore x64
+
+Conduit includes a native UWP Direct3D 12 path. Configure for WindowsStore, not
+a desktop executable repackaged as AppX. On Windows with the UWP C++ tools and
+Windows SDK installed, use a fresh UWP developer prompt:
+
+```bat
+vcvarsall.bat x64 store 10.0.22621.0
+cmake --preset windows-uwp-x64
+cmake --build --preset windows-uwp-x64
+```
+
+The separate `uwp` CI workflow compiles this target. When used by a CMake
+application with `CMAKE_SYSTEM_NAME=WindowsStore`, it exports
+`CONDUIT_HAS_UWP=1`, selects DX12, and links the required OS import libraries.
+For this build, pass an ABI `IUnknown*` for a CoreWindow in
+`native_window::window`; desktop builds still use an HWND. See
+[WindowsStore integration](docs/WINDOWSSTORE.md) for the contract and validation limits.
 
 ## Vulkan 1.1
 

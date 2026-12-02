@@ -16,12 +16,23 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(GNUInstallDirs)
 
+set(CONDUIT_UWP OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
+    set(CONDUIT_UWP ON)
+    if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR
+       CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM|arm|aarch)" OR
+       CMAKE_CXX_COMPILER_TARGET MATCHES "^(arm|aarch)" OR
+       CMAKE_GENERATOR_PLATFORM MATCHES "^(ARM|arm)")
+        message(FATAL_ERROR "Conduit WindowsStore currently supports Xbox x64 only")
+    endif()
+endif()
+
 set(_conduit_windows_x64 OFF)
-if(WIN32 AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$" AND NOT CMAKE_CXX_COMPILER_TARGET MATCHES "^(aarch64|arm64)")
+if(WIN32 AND NOT CONDUIT_UWP AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$" AND NOT CMAKE_CXX_COMPILER_TARGET MATCHES "^(aarch64|arm64)")
     set(_conduit_windows_x64 ON)
 endif()
 set(_conduit_vulkan_default ON)
-if(APPLE OR EMSCRIPTEN)
+if(APPLE OR EMSCRIPTEN OR CONDUIT_UWP)
     set(_conduit_vulkan_default OFF)
 endif()
 set(_conduit_webgpu_default OFF)
@@ -34,13 +45,18 @@ option(CONDUIT_D3D12 "Build the Direct3D 12 backend" ${WIN32})
 option(CONDUIT_D3D11 "Build the Direct3D 11 backend" OFF)
 option(CONDUIT_METAL "Build the Metal backend" ${APPLE})
 set(_conduit_gles_default ON)
-if(APPLE)
+if(APPLE OR CONDUIT_UWP)
     set(_conduit_gles_default OFF)
 endif()
 option(CONDUIT_GLES "Build the OpenGL ES 3 / WebGL 2 backend (last resort for phones and Firefox)" ${_conduit_gles_default})
 option(CONDUIT_WEBGPU "Build the WebGPU backend" ${_conduit_webgpu_default})
 option(CONDUIT_STREAMLINE "Build the DLSS, Reflex and frame generation layer" ${_conduit_windows_x64})
-option(CONDUIT_BUILD_TESTS "Build the conduit tests" ${CONDUIT_TOP_LEVEL})
+set(_conduit_tests_default ${CONDUIT_TOP_LEVEL})
+if(CONDUIT_UWP)
+    # Desktop test executables are not deployable UWP applications.
+    set(_conduit_tests_default OFF)
+endif()
+option(CONDUIT_BUILD_TESTS "Build the conduit tests" ${_conduit_tests_default})
 option(CONDUIT_INSTALL "Generate the install target" ${CONDUIT_TOP_LEVEL})
 option(CONDUIT_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(CONDUIT_LTO "Build conduit with link-time optimization" OFF)
@@ -50,6 +66,20 @@ set(CONDUIT_PGO "" CACHE STRING "Profile-guided optimization with clang or gcc: 
 set_property(CACHE CONDUIT_PGO PROPERTY STRINGS "" generate use)
 set(CONDUIT_PGO_DATA "" CACHE FILEPATH "Profile for CONDUIT_PGO=use: a .profdata file for clang, a directory of .gcda files for gcc")
 set(CONDUIT_DEPS_DIR "" CACHE PATH "Directory with Vulkan-Headers, volk, vma, d3d12ma, DirectX-Headers, Streamline and wgpu checkouts")
+
+if(CONDUIT_UWP)
+    if(NOT CONDUIT_D3D12)
+        message(FATAL_ERROR "Conduit UWP requires the Direct3D 12 backend")
+    endif()
+    foreach(backend VULKAN D3D11 METAL WEBGPU GLES STREAMLINE)
+        if(CONDUIT_${backend})
+            message(FATAL_ERROR "CONDUIT_${backend} is not supported by the native UWP backend")
+        endif()
+    endforeach()
+    if(CONDUIT_BUILD_TESTS)
+        message(FATAL_ERROR "Conduit desktop test executables cannot run in an AppContainer; use a desktop build for those tests")
+    endif()
+endif()
 
 include(conduit_dependencies)
 include(conduit_shaders)
@@ -145,6 +175,13 @@ set_target_properties(conduit PROPERTIES
     VISIBILITY_INLINES_HIDDEN ON
     POSITION_INDEPENDENT_CODE ON)
 target_compile_features(conduit PUBLIC cxx_std_23)
+if(CONDUIT_UWP)
+    # Public feature flag is also the contract used by applications that consume Conduit.
+    target_compile_definitions(conduit PUBLIC CONDUIT_HAS_UWP=1
+        WINAPI_FAMILY=WINAPI_FAMILY_APP _WIN32_WINNT=0x0A00)
+    # Unlike the desktop backend, AppContainer code uses imported OS entry points.
+    target_link_libraries(conduit PUBLIC d3d12 dxgi windowsapp runtimeobject)
+endif()
 target_include_directories(conduit
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

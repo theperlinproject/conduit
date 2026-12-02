@@ -41,6 +41,12 @@ namespace conduit::d3d12 {
             bool init() {
                 state_ = std::make_shared<instance_state>();
                 library& lib = state_->lib;
+#if defined(CONDUIT_HAS_UWP)
+                lib.create_device = &D3D12CreateDevice;
+                lib.get_debug_interface = &D3D12GetDebugInterface;
+                lib.serialize_root_signature = &D3D12SerializeVersionedRootSignature;
+                lib.create_factory2 = &CreateDXGIFactory2;
+#else
                 lib.d3d12 = LoadLibraryW(L"d3d12.dll");
                 lib.dxgi = LoadLibraryW(L"dxgi.dll");
                 if (!lib.d3d12 || !lib.dxgi)
@@ -53,6 +59,7 @@ namespace conduit::d3d12 {
                     GetProcAddress(lib.d3d12, "D3D12SerializeVersionedRootSignature"));
                 lib.create_factory2 =
                     function_cast<decltype(lib.create_factory2)>(GetProcAddress(lib.dxgi, "CreateDXGIFactory2"));
+#endif
                 if (options_.hooks.dxgi_create_factory)
                     lib.create_factory2 =
                         reinterpret_cast<decltype(lib.create_factory2)>(options_.hooks.dxgi_create_factory);
@@ -84,11 +91,13 @@ namespace conduit::d3d12 {
                                                state_->factory.put_void())))
                     return false;
 
+#if !defined(CONDUIT_HAS_UWP)
                 const auto f5 = state_->factory.try_as<IDXGIFactory5>();
                 BOOL tearing = FALSE;
                 if (f5 &&
                     SUCCEEDED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing))))
                     state_->tearing = tearing != FALSE;
+#endif
 
                 enumerate_adapters();
                 return true;
@@ -150,9 +159,11 @@ namespace conduit::d3d12 {
                                   : (d.DedicatedVideoMemory > (512ull << 20) ? adapter_type::discrete
                                                                              : adapter_type::integrated);
 
+#if !defined(CONDUIT_HAS_UWP)
                 LARGE_INTEGER umd{};
                 if (SUCCEEDED(adapter->CheckInterfaceSupport(winrt::guid_of<IDXGIDevice>(), &umd)))
                     a.driver_version = static_cast<uint64_t>(umd.QuadPart);
+#endif
 
                 winrt::com_ptr<ID3D12Device> probe;
                 if (FAILED(state_->lib.create_device(adapter.get(), D3D_FEATURE_LEVEL_12_0,
@@ -563,13 +574,14 @@ namespace conduit::d3d12 {
         if (!a3)
             return out;
         DXGI_QUERY_VIDEO_MEMORY_INFO local{}, non_local{};
-        if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
-            SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &non_local))) {
+        if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) {
             out.device_budget = local.Budget;
             out.device_usage = local.CurrentUsage;
-            out.host_budget = non_local.Budget;
-            out.host_usage = non_local.CurrentUsage;
             out.valid = true;
+            if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &non_local))) {
+                out.host_budget = non_local.Budget;
+                out.host_usage = non_local.CurrentUsage;
+            }
         }
         return out;
     }

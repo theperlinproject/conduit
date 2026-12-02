@@ -53,7 +53,13 @@ namespace conduit::d3d12 {
         // each other's signals; the fence is read again after every wake because an auto-reset event can still
         // hold the signal of an earlier wait that timed out
         bool wait_value(ID3D12Fence* fence, uint64_t value, DWORD timeout_ms) {
+            if (fence->GetCompletedValue() >= value)
+                return true;
+#if defined(CONDUIT_HAS_UWP)
+            thread_local winrt::handle event{CreateEventExW(nullptr, nullptr, 0, EVENT_MODIFY_STATE | SYNCHRONIZE)};
+#else
             thread_local winrt::handle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+#endif
             const ULONGLONG start = GetTickCount64();
             while (fence->GetCompletedValue() < value) {
                 DWORD left = INFINITE;
@@ -66,7 +72,7 @@ namespace conduit::d3d12 {
                 // without a usable event, a null one makes the call itself block until the value is reached
                 if (!event || FAILED(fence->SetEventOnCompletion(value, event.get())))
                     return SUCCEEDED(fence->SetEventOnCompletion(value, nullptr));
-                if (WaitForSingleObject(event.get(), left) == WAIT_FAILED)
+                if (WaitForSingleObjectEx(event.get(), left, FALSE) == WAIT_FAILED)
                     return false;
             }
             return true;

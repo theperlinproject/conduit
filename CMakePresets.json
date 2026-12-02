@@ -91,6 +91,20 @@
       "cacheVariables": {
         "CMAKE_OSX_ARCHITECTURES": "x86_64"
       }
+    },
+    {
+      "name": "windows-uwp-x64",
+      "displayName": "WindowsStore x64 (Xbox UWP)",
+      "inherits": "windows",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "cl",
+        "CMAKE_CXX_COMPILER": "cl",
+        "CMAKE_SYSTEM_NAME": "WindowsStore",
+        "CMAKE_SYSTEM_VERSION": "10.0.22621.0",
+        "CMAKE_SYSTEM_PROCESSOR": "AMD64",
+        "CONDUIT_BUILD_TESTS": "OFF",
+        "CONDUIT_LTO": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -117,6 +131,10 @@
     {
       "name": "macos-x64",
       "configurePreset": "macos-x64"
+    },
+    {
+      "name": "windows-uwp-x64",
+      "configurePreset": "windows-uwp-x64"
     }
   ],
   "testPresets": [

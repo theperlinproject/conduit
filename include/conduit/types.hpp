@@ -573,6 +573,8 @@ namespace conduit {
     enum class present_mode : uint8_t { fifo, mailbox, immediate };
 
     struct native_window {
+        // On Windows desktop: HWND. With CONDUIT_HAS_UWP: borrowed IUnknown* for a
+        // CoreWindow, not an HWND. The DX12 swapchain retains its own COM reference.
         void* window = nullptr;
         void* display = nullptr;
         bool wayland = false;

@@ -16,14 +16,24 @@ namespace conduit::d3d12 {
             }
 
             bool init() {
+#if defined(CONDUIT_HAS_UWP)
+                core_window_.copy_from(static_cast<IUnknown*>(desc_.window.window));
+                if (!core_window_)
+                    return false;
+#else
                 hwnd_ = static_cast<HWND>(desc_.window.window);
                 if (!hwnd_)
                     return false;
+#endif
                 width_ = desc_.width;
                 height_ = desc_.height;
                 present_mode_ = desc_.present;
                 image_count_ = std::clamp(desc_.image_count, 2u, 8u);
+#if defined(CONDUIT_HAS_UWP)
+                tearing_ = false;
+#else
                 tearing_ = device_.instance_info().tearing;
+#endif
                 hdr_ = false;
 
                 DXGI_SWAP_CHAIN_DESC1 sd{};
@@ -33,30 +43,62 @@ namespace conduit::d3d12 {
                 sd.SampleDesc.Count = 1;
                 sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | (desc_.allow_sampling ? DXGI_USAGE_SHADER_INPUT : 0);
                 sd.BufferCount = image_count_;
+#if defined(CONDUIT_HAS_UWP)
+                sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+#else
                 sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+#endif
                 sd.Scaling = DXGI_SCALING_STRETCH;
                 sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
                 sd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
                            (tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
-                flags_ = sd.Flags;
-
                 winrt::com_ptr<IDXGISwapChain1> sc1;
-                if (FAILED(device_.instance_info().factory->CreateSwapChainForHwnd(
-                        device_.direct_queue().queue.get(), hwnd_, &sd, nullptr, nullptr, sc1.put()))) {
-                    if (!desc_.hdr)
-                        return false;
+                const auto create_chain = [&]() {
+                    sc1 = nullptr;
+#if defined(CONDUIT_HAS_UWP)
+                    return device_.instance_info().factory->CreateSwapChainForCoreWindow(
+                        device_.direct_queue().queue.get(), core_window_.get(), &sd, nullptr, sc1.put());
+#else
+                    return device_.instance_info().factory->CreateSwapChainForHwnd(
+                        device_.direct_queue().queue.get(), hwnd_, &sd, nullptr, nullptr, sc1.put());
+#endif
+                };
+                const auto try_format = [&]() {
+#if defined(CONDUIT_HAS_UWP)
+                    // Some runtime/driver combinations do not expose a waitable presentation queue.
+                    // Retry the same format without this optional flag before considering SDR fallback.
+                    sd.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+                    HRESULT result = create_chain();
+                    if (FAILED(result)) {
+                        sd.Flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+                        result = create_chain();
+                    }
+                    return result;
+#else
+                    return create_chain();
+#endif
+                };
+                HRESULT hr = try_format();
+                if (FAILED(hr) && desc_.hdr) {
                     sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                    if (FAILED(device_.instance_info().factory->CreateSwapChainForHwnd(
-                            device_.direct_queue().queue.get(), hwnd_, &sd, nullptr, nullptr, sc1.put())))
-                        return false;
+                    hr = try_format();
                 }
+                if (FAILED(hr)) {
+                    device_.check_removed(hr, "CreateSwapChain");
+                    return false;
+                }
+                flags_ = sd.Flags;
                 format_ = sd.Format;
                 chain_ = sc1.try_as<IDXGISwapChain3>();
                 if (!chain_)
                     return false;
+#if !defined(CONDUIT_HAS_UWP)
                 device_.instance_info().factory->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
-                chain_->SetMaximumFrameLatency(std::min(image_count_ - 1, (std::max)(1u, device_.frames_in_flight())));
-                waitable_.attach(chain_->GetFrameLatencyWaitableObject());
+#endif
+                if (flags_ & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+                    chain_->SetMaximumFrameLatency(std::min(image_count_ - 1, (std::max)(1u, device_.frames_in_flight())));
+                    waitable_.attach(chain_->GetFrameLatencyWaitableObject());
+                }
 
                 if (format_ == DXGI_FORMAT_R16G16B16A16_FLOAT) {
                     UINT support = 0;
@@ -69,14 +111,22 @@ namespace conduit::d3d12 {
             }
 
             bool acquire(image& out) override {
-                if (width_ == 0 || height_ == 0 || IsIconic(hwnd_))
+                if (width_ == 0 || height_ == 0)
                     return false;
+#if !defined(CONDUIT_HAS_UWP)
+                if (IsIconic(hwnd_))
+                    return false;
+#endif
                 if (pending_resize_ && !do_resize())
                     return false;
+                if (!chain_)
+                    return false;
                 if (!acquired_ && waitable_)
-                    WaitForSingleObjectEx(waitable_.get(), 1000, TRUE);
-                acquired_ = true;
+                    WaitForSingleObjectEx(waitable_.get(), 1000, FALSE);
                 const UINT index = chain_->GetCurrentBackBufferIndex();
+                if (index >= textures_.size() || !textures_[index])
+                    return false;
+                acquired_ = true;
                 out.index = index;
                 out.texture = textures_[index];
                 return true;
@@ -117,7 +167,9 @@ namespace conduit::d3d12 {
                 return do_resize();
             }
 
-            void set_present_mode(present_mode mode) override { present_mode_ = mode; }
+            void set_present_mode(present_mode mode) override {
+                present_mode_ = desc_.present = mode;
+            }
             format get_format() const override {
                 return format_ == DXGI_FORMAT_R16G16B16A16_FLOAT ? format::rgba16_float : format::bgra8_unorm;
             }
@@ -140,7 +192,9 @@ namespace conduit::d3d12 {
                 // buffers may still be in flight and every reference must be gone before ResizeBuffers
                 device_.wait_idle();
                 release_buffers();
-                const HRESULT hr = chain_->ResizeBuffers(0, width_, height_, DXGI_FORMAT_UNKNOWN, flags_);
+                // A failed recreation can leave the chain empty; retry creation instead of dereferencing it.
+                const HRESULT hr = chain_ ? chain_->ResizeBuffers(0, width_, height_, DXGI_FORMAT_UNKNOWN, flags_)
+                                          : E_FAIL;
                 if (FAILED(hr)) {
                     device_.report_error("swapchain ResizeBuffers failed (0x" + hex_string(static_cast<uint32_t>(hr)) +
                                          "); building a new swapchain");
@@ -152,17 +206,19 @@ namespace conduit::d3d12 {
                     pending_resize_ = !init();
                     return !pending_resize_;
                 }
-                pending_resize_ = false;
                 acquired_ = false;
-                return wrap_buffers();
+                pending_resize_ = !wrap_buffers();
+                return !pending_resize_;
             }
 
             bool wrap_buffers() {
                 textures_.resize(image_count_);
                 for (uint32_t i = 0; i < image_count_; i++) {
                     winrt::com_ptr<ID3D12Resource> res;
-                    if (FAILED(chain_->GetBuffer(i, winrt::guid_of<ID3D12Resource>(), res.put_void())))
+                    if (FAILED(chain_->GetBuffer(i, winrt::guid_of<ID3D12Resource>(), res.put_void()))) {
+                        release_buffers();
                         return false;
+                    }
                     texture_desc td;
                     td.width = width_;
                     td.height = height_;
@@ -171,6 +227,10 @@ namespace conduit::d3d12 {
                                (desc_.allow_sampling ? texture_usage::sampled : texture_usage::none) |
                                texture_usage::copy_dst;
                     textures_[i] = device_.wrap_swapchain_image(res.get(), td);
+                    if (!textures_[i]) {
+                        release_buffers();
+                        return false;
+                    }
                 }
                 return true;
             }
@@ -184,7 +244,11 @@ namespace conduit::d3d12 {
 
             device& device_;
             swapchain_desc desc_;
+#if defined(CONDUIT_HAS_UWP)
+            winrt::com_ptr<IUnknown> core_window_;
+#else
             HWND hwnd_ = nullptr;
+#endif
             winrt::com_ptr<IDXGISwapChain3> chain_;
             winrt::handle waitable_;
             std::vector<texture_handle> textures_;

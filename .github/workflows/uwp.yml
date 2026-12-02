@@ -1,0 +1,43 @@
+name: uwp
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: conduit-uwp-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windowsstore-x64:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build native Conduit WindowsStore library
+        shell: powershell
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+          $sdk = Get-ChildItem (Join-Path $kits 'Include') -Directory | Where-Object { $_.Name -match '^10\.0\.\d+\.0$' -and (Test-Path (Join-Path $_.FullName 'cppwinrt\winrt\base.h')) -and (Test-Path (Join-Path $kits "Lib\$($_.Name)\um\x64\WindowsApp.lib")) } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$sdk) { throw 'Install a Windows SDK with C++/WinRT and the x64 WindowsApp import library.' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ tools are missing.' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          @"
+          @echo off
+          call "$vcvars" x64 store $($sdk.Name)
+          if errorlevel 1 exit /b 1
+          cmake --preset windows-uwp-x64 -DCMAKE_SYSTEM_VERSION=$($sdk.Name) -DCONDUIT_WARNINGS_AS_ERRORS=OFF
+          if errorlevel 1 exit /b 1
+          cmake --build --preset windows-uwp-x64 --parallel 4
+          if errorlevel 1 exit /b 1
+          "@ | Set-Content build-conduit-uwp.cmd -Encoding ASCII
+          & cmd.exe /d /c build-conduit-uwp.cmd
+          if ($LASTEXITCODE -ne 0) { throw "Conduit WindowsStore build failed ($LASTEXITCODE)" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conduit-uwp-x64
+          path: build/windows-uwp-x64/conduit.lib
+          if-no-files-found: error

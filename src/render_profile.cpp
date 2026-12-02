@@ -13,6 +13,10 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#if defined(CONDUIT_HAS_UWP)
+#include <roapi.h>
+#include <winrt/Windows.System.h>
+#endif
 #elif defined(__APPLE__)
 #include <TargetConditionals.h>
 #include <sys/sysctl.h>
@@ -735,6 +739,20 @@ namespace conduit {
         info.performance_cores = info.logical_cores;
 #if defined(__EMSCRIPTEN__)
         info.os = os_kind::web;
+#elif defined(CONDUIT_HAS_UWP)
+        info.os = os_kind::windows;
+        // This may be called from a native engine thread rather than the UI apartment.
+        // Do not uninitialize an apartment owned by the caller on RPC_E_CHANGED_MODE.
+        const HRESULT apartment = RoInitialize(RO_INIT_MULTITHREADED);
+        if (SUCCEEDED(apartment) || apartment == RPC_E_CHANGED_MODE) {
+            try {
+                info.memory_bytes = winrt::Windows::System::MemoryManager::AppMemoryUsageLimit();
+            } catch (...) {
+                // Leave the budget unknown rather than reporting all console RAM as available.
+            }
+        }
+        if (SUCCEEDED(apartment))
+            RoUninitialize();
 #elif defined(_WIN32)
         info.os = os_kind::windows;
         MEMORYSTATUSEX memory{};
