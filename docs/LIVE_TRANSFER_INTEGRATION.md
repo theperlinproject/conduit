@@ -1,0 +1,7 @@
+# Live resource queue handoffs
+
+The `device_limits::copy_image_granularity` field exposes the dedicated copy queue's image transfer granularity. Vulkan fills it from the selected queue family; D3D12 and the null device use texel granularity (separate copy footprint alignment still applies). Zero means whole-subresource-only for that dimension. Applications must rebuild against these headers and the matching library.
+
+Paired texture queue handoffs follow the same contract as buffer handoffs: record a release barrier on the source queue, signal a fence, wait on the destination queue, then record an acquire with matching source/destination states and queues. The Vulkan backend uses matching queue-family ownership transfers for exclusive resources when the families differ. When there is no family ownership change, the release performs the layout transition and the acquire keeps the new layout. The validator updates the logical state at the source barrier rather than twice. D3D12 retains its COMMON-state handoff mechanism. The null backend mirrors the logical validator behavior.
+
+The updated Perlin client uses this to transfer eligible already-used buffers and sampled textures before the next graphics submission. Dedicated copy scheduling remains experimental in Perlin. All nine CPU/null tests passed with warnings-as-errors; native driver compilation and execution were not tested in this environment.

@@ -388,7 +388,13 @@ static void test_raster(device& dev) {
     CHECK(dev.stats().live_textures == 0);
 }
 
-static void test_compute_indirect(device& dev) {
+static void test_compute_indirect(device& dev, bool async = false) {
+    frame_compute_chain chain;
+    if (async && (!dev.caps().features.draw_indirect_count || !dev.caps().features.multi_draw_indirect ||
+        dev.caps().limits.max_indirect_draw_count < 8 || !chain.init(dev))) {
+        std::printf("  async compact cull unavailable: skipped\n");
+        return;
+    }
     scene s = build_scene(dev);
     shader_handle cs = make_shader(dev, "cull.cs.spv", shader_stage::compute);
     const bind_layout_entry entries[] = {{0, binding_type::storage_buffer_rw, shader_stage::compute},
@@ -404,12 +410,17 @@ static void test_compute_indirect(device& dev) {
     CHECK(cpipe);
 
     const uint64_t arg_bytes = sizeof(draw_indexed_indirect_command) * 8;
-    buffer_handle args =
-        make_buffer(dev, arg_bytes, buffer_usage::storage | buffer_usage::indirect | buffer_usage::copy_dst,
-                    memory_class::gpu_only, "args");
-    buffer_handle counter =
-        make_buffer(dev, 16, buffer_usage::storage | buffer_usage::indirect | buffer_usage::copy_dst,
-                    memory_class::gpu_only, "counter");
+    buffer_desc shared{};
+    shared.size = arg_bytes;
+    shared.usage = buffer_usage::storage | buffer_usage::indirect | buffer_usage::copy_dst;
+    shared.memory = memory_class::gpu_only;
+    shared.stride = 4;
+    shared.cross_queue = async;
+    shared.name = "args";
+    buffer_handle args = dev.create_buffer(shared);
+    shared.size = 16;
+    shared.name = "counter";
+    buffer_handle counter = dev.create_buffer(shared);
     const bind_group_entry ge[] = {{0, 0, {args, 0, arg_bytes}, {}, {}}, {1, 0, {}, {}, {}}};
     bind_group_entry group[2] = {ge[0], ge[1]};
     group[1].buffer = {counter, 0, 16};
@@ -420,48 +431,58 @@ static void test_compute_indirect(device& dev) {
 
     const float tint[4] = {1.0f, 0.5f, 0.25f, 1.0f};
     const uint32_t offsets[] = {0};
-    command_list* cl = dev.acquire_command_list(queue_type::graphics);
-    cl->barrier(texture_barrier{s.target, state::undefined, state::color_target});
-    const buffer_barrier zero[] = {{args, state::undefined, state::copy_dst},
-                                   {counter, state::undefined, state::copy_dst}};
-    const bool compact = dev.caps().features.multi_draw_indirect && dev.caps().features.draw_indirect_count &&
-                         dev.caps().limits.max_indirect_draw_count >= 8;
-    gpu_cull_job culling;
-    culling.draws = {args, 0, 8, sizeof(draw_indexed_indirect_command)};
-    culling.count_buffer = counter;
-    culling.mode = gpu_draw_mode::compact_count;
-    if (compact) {
-        cl->set_pipeline(cpipe);
-        cl->set_bind_group(0, cg, {});
-        CHECK(record_gpu_cull(dev, *cl, culling));
-    } else {
-        // This test shader compacts draws, so zero the unused slots for the legacy fixed-count fallback.
-        cl->barrier({}, zero);
-        cl->fill_buffer(args, 0, arg_bytes, 0);
-        cl->fill_buffer(counter, 0, 16, 0);
-        const buffer_barrier to_shader[] = {{args, state::copy_dst, state::shader_write},
-                                            {counter, state::copy_dst, state::shader_write}};
-        cl->barrier({}, to_shader);
-        cl->set_pipeline(cpipe);
-        cl->set_bind_group(0, cg, {});
-        cl->dispatch(1, 1, 1);
-        const buffer_barrier to_draw[] = {{args, state::shader_write, state::indirect_argument},
-                                          {counter, state::shader_write, state::indirect_argument}};
-        cl->barrier({}, to_draw);
+    if (async) {
+        auto* prime = dev.acquire_command_list(queue_type::graphics);
+        chain.submit_graphics(dev, *prime, {}, false);
     }
-    begin_pass(cl, s);
-    cl->set_pipeline(s.pipe_front);
-    cl->set_bind_group(0, s.group, offsets);
-    cl->push_constants(tint, sizeof(tint));
-    cl->set_vertex_buffer(0, s.vertices);
-    cl->set_vertex_buffer(1, s.instances);
-    cl->set_index_buffer(s.indices, index_type::u16);
-    if (compact)
-        CHECK(record_gpu_draws(dev, *cl, culling));
-    else
-        cl->draw_indexed_indirect(args, 0, 8, sizeof(draw_indexed_indirect_command));
-    cl->end_rendering();
-    dev.submit(queue_type::graphics, cl);
+    for (unsigned frame = 0; frame < (async ? 3u : 1u); ++frame) {
+        command_list* cl = dev.acquire_command_list(queue_type::graphics);
+        cl->barrier(texture_barrier{s.target, frame ? state::color_target : state::undefined, state::color_target});
+        const buffer_barrier zero[] = {{args, state::undefined, state::copy_dst},
+                                       {counter, state::undefined, state::copy_dst}};
+        const bool compact = dev.caps().features.multi_draw_indirect && dev.caps().features.draw_indirect_count &&
+                             dev.caps().limits.max_indirect_draw_count >= 8;
+        gpu_cull_job culling;
+        culling.draws = {args, 0, 8, sizeof(draw_indexed_indirect_command)};
+        culling.count_buffer = counter;
+        culling.mode = gpu_draw_mode::compact_count;
+        if (frame) culling.args_before = culling.count_before = state::indirect_argument;
+        if (compact) {
+            auto* compute = async ? dev.acquire_command_list(queue_type::compute) : cl;
+            compute->set_pipeline(cpipe);
+            compute->set_bind_group(0, cg, {});
+            CHECK(record_gpu_cull(dev, *compute, culling));
+            if (async) CHECK(chain.submit_compute(*compute));
+        } else {
+            // This test shader compacts draws, so zero the unused slots for the legacy fixed-count fallback.
+            cl->barrier({}, zero);
+            cl->fill_buffer(args, 0, arg_bytes, 0);
+            cl->fill_buffer(counter, 0, 16, 0);
+            const buffer_barrier to_shader[] = {{args, state::copy_dst, state::shader_write},
+                                                {counter, state::copy_dst, state::shader_write}};
+            cl->barrier({}, to_shader);
+            cl->set_pipeline(cpipe);
+            cl->set_bind_group(0, cg, {});
+            cl->dispatch(1, 1, 1);
+            const buffer_barrier to_draw[] = {{args, state::shader_write, state::indirect_argument},
+                                              {counter, state::shader_write, state::indirect_argument}};
+            cl->barrier({}, to_draw);
+        }
+        begin_pass(cl, s);
+        cl->set_pipeline(s.pipe_front);
+        cl->set_bind_group(0, s.group, offsets);
+        cl->push_constants(tint, sizeof(tint));
+        cl->set_vertex_buffer(0, s.vertices);
+        cl->set_vertex_buffer(1, s.instances);
+        cl->set_index_buffer(s.indices, index_type::u16);
+        if (compact)
+            CHECK(record_gpu_draws(dev, *cl, culling));
+        else
+            cl->draw_indexed_indirect(args, 0, 8, sizeof(draw_indexed_indirect_command));
+        cl->end_rendering();
+        if (async) chain.submit_graphics(dev, *cl, {}, false);
+        else dev.submit(queue_type::graphics, cl);
+    }
 
     std::vector<uint8_t> img;
     read_target(dev, s, img);
@@ -469,9 +490,11 @@ static void test_compute_indirect(device& dev) {
         const bool drawn = i == 0 || i == 2 || i == 5;
         CHECK((instance_pixel(img, i)[3] == 255) == drawn);
     }
-    expect_no_errors(dev, "compute indirect");
-    std::printf("  indirect path: %s\n",
-                compact ? "draw-indirect-count" : "multi-draw-indirect");
+    expect_no_errors(dev, async ? "async compute indirect" : "compute indirect");
+    std::printf("  indirect path: %s%s\n", async ? "async " : "",
+                dev.caps().features.multi_draw_indirect && dev.caps().features.draw_indirect_count &&
+                dev.caps().limits.max_indirect_draw_count >= 8 ? "draw-indirect-count" : "multi-draw-indirect");
+    if (async) { dev.wait_idle(); chain.shutdown(); }
 
     dev.destroy(cg);
     dev.destroy(args);
@@ -641,6 +664,7 @@ int main(int argc, char** argv) {
     test_fill_and_fences(*dev);
     test_raster(*dev);
     test_compute_indirect(*dev);
+    test_compute_indirect(*dev, true);
     test_native_texture(*dev);
     test_frames_and_retire(*dev);
     test_threaded_recording(*dev);

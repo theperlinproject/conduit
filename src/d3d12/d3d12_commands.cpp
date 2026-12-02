@@ -138,7 +138,7 @@ namespace conduit::d3d12 {
                 fail("barrier on an unknown texture");
                 continue;
             }
-            if (device_.use_validator_)
+            if (device_.use_validator_ && (tb.src_queue == tb.dst_queue || queue_ == tb.src_queue))
                 device_.validator_.barrier(tb);
             const bool handoff = tb.src_queue != tb.dst_queue;
             // queue handoff goes through common: the releasing list parks the resource there, the acquiring one moves it on
@@ -155,13 +155,26 @@ namespace conduit::d3d12 {
             }
             if (device_.use_validator_ && (bb.src_queue == bb.dst_queue || queue_ == bb.src_queue))
                 device_.validator_.barrier(bb);
-            if (buf->desc.memory == memory_class::upload || buf->desc.memory == memory_class::readback ||
-                buf->desc.cross_queue)
+            if (buf->desc.memory == memory_class::upload || buf->desc.memory == memory_class::readback)
                 continue;
             const bool handoff = bb.src_queue != bb.dst_queue;
             const D3D12_RESOURCE_STATES target =
                 handoff && queue_ == bb.src_queue ? D3D12_RESOURCE_STATE_COMMON : to_states(bb.after, queue_);
-            transition_buffer(out, *buf, target);
+            if (buf->desc.cross_queue) {
+                // Buffers decay to COMMON after ExecuteCommandLists, but NOT
+                // between commands in the same list. A promotable logical
+                // before-state is valid for a decayed buffer as well. Use the
+                // caller's explicit before-state rather than a shared mutable
+                // state that parallel graphics/compute recording could race.
+                // In particular COPY_DEST -> UAV -> INDIRECT requires real
+                // transitions within a single dispatch list.
+                const D3D12_RESOURCE_STATES before = handoff && queue_ != bb.src_queue
+                    ? D3D12_RESOURCE_STATE_COMMON : to_states(bb.before, queue_);
+                if (before != target)
+                    out.push_back(make_transition(buf->resource.get(), 0, before, target));
+            } else {
+                transition_buffer(out, *buf, target);
+            }
         }
 
         if (out.empty())

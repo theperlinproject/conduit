@@ -235,9 +235,13 @@ namespace conduit {
                 f.gpu_driven = true;
                 f.indexed_indirect = f.compute_dispatch = f.gpu_queue_waits = true;
                 f.async_compute = f.dedicated_copy_queue = f.timestamp_queries = true;
+                // All emulated submissions execute on the host; exercise the
+                // conservative shared-lane scheduling policy.
+                f.independent_copy_compute = false;
                 f.sampler_anisotropy = true;
                 f.texture_compression_bc = true;
                 f.enhanced_barriers = true;
+                caps_.limits.copy_image_granularity = {1, 1, 1};
                 caps_.limits.max_texture2d = 16384;
                 caps_.limits.max_texture_layers = 2048;
                 caps_.limits.max_msaa_samples = 4;
@@ -538,7 +542,8 @@ namespace conduit {
             for (const texture_barrier& b : textures) {
                 if (in_rendering_)
                     error("barrier recorded inside a rendering pass");
-                device_.validator().barrier(b);
+                if (b.src_queue == b.dst_queue || queue_ == b.src_queue)
+                    device_.validator().barrier(b);
                 counters_.barriers++;
             }
             for (const buffer_barrier& b : buffers) {

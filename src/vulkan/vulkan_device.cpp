@@ -130,8 +130,17 @@ namespace conduit::vk {
         }
         if (copy >= 0)
             slots[2] = {static_cast<uint32_t>(copy), 0};
-        else if (slots[1].family != static_cast<uint32_t>(gfx) || slots[1].index != 0)
-            slots[2] = slots[1];
+        else {
+            // Prefer a third native queue over aliasing compute and copy.
+            const uint32_t g = static_cast<uint32_t>(gfx);
+            const uint32_t next = slots[1].family == g ? slots[1].index + 1 : 1;
+            if (next < fams[g].queueCount)
+                slots[2] = {g, next};
+            else if (slots[1].family != g && slots[1].index + 1 < fams[slots[1].family].queueCount)
+                slots[2] = {slots[1].family, slots[1].index + 1};
+            else if (slots[1].family != g || slots[1].index != 0)
+                slots[2] = slots[1];
+        }
 
         queue_priorities_.fill(1.0f);
         std::vector<VkDeviceQueueCreateInfo> infos;
@@ -157,6 +166,8 @@ namespace conduit::vk {
             qi.pQueuePriorities = queue_priorities_.data();
             infos.push_back(qi);
         }
+        const auto granularity = fams[slots[2].family].minImageTransferGranularity;
+        caps_.limits.copy_image_granularity = {granularity.width, granularity.height, granularity.depth};
         queue_create_infos_ = std::move(infos);
         for (size_t i = 0; i < queue_count; i++) {
             queues_[i].family = slots[i].family;
@@ -525,8 +536,11 @@ namespace conduit::vk {
         caps_.features.timestamp_queries = phys_.props.limits.timestampComputeAndGraphics != 0;
         caps_.features.pipeline_cache_blob = pipeline_cache_ != VK_NULL_HANDLE;
         caps_.features.async_compute = queues_[1].queue != queues_[0].queue;
-        caps_.features.dedicated_copy_queue =
-            queues_[2].queue != queues_[0].queue && queues_[2].queue != queues_[1].queue;
+        // A queue distinct from graphics remains useful even if it shares the
+        // compute lane; only three distinct native queues can overlap all three.
+        caps_.features.dedicated_copy_queue = queues_[2].queue != queues_[0].queue;
+        caps_.features.independent_copy_compute = caps_.features.async_compute &&
+            caps_.features.dedicated_copy_queue && queues_[1].queue != queues_[2].queue;
         caps_.features.mesh_shaders = phys_.has("VK_EXT_mesh_shader");
         caps_.features.geometry_shaders = sup2.features.geometryShader != VK_FALSE;
         caps_.features.work_graphs = phys_.has("VK_AMDX_shader_enqueue");
@@ -1921,7 +1935,7 @@ namespace conduit::vk {
             if (fence_rec* f = fences_.get(s.fence))
                 signals.push_back({f->timeline.get(), s.value});
         VkSemaphore acquire = VK_NULL_HANDLE;
-        if (queue_type == conduit::queue_type::graphics)
+        if (queue_type == conduit::queue_type::graphics && desc.wait_for_swapchain)
             acquire = pending_acquire_.exchange(VK_NULL_HANDLE);
 
         const VkResult r = queue_submit(q, cmds, waits, signals, acquire, VK_NULL_HANDLE);

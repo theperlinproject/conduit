@@ -96,6 +96,9 @@ namespace conduit {
         bool compute_dispatch = false;
         // Queue fence waits can be scheduled on the GPU without a host wait.
         bool gpu_queue_waits = false;
+        // Copy and compute have distinct native queues (not a promise of
+        // independent physical engines or concurrent execution).
+        bool independent_copy_compute = false;
     };
 
     struct device_limits {
@@ -116,6 +119,10 @@ namespace conduit {
         float max_anisotropy = 1.0f;
         float timestamp_period_ns = 1.0f;
         uint32_t max_indirect_draw_count = UINT32_MAX;
+        // Dedicated copy queue image transfer granularity, in texels for
+        // uncompressed formats and in blocks for compressed formats.
+        // Zero means only whole subresources are supported.
+        std::array<uint32_t, 3> copy_image_granularity{0, 0, 0};
     };
 
     struct device_caps {
@@ -264,6 +271,10 @@ namespace conduit {
         std::span<command_list* const> lists;
         std::span<const fence_op> waits;
         std::span<const fence_op> signals;
+        // Only submissions that may touch the acquired swapchain image need its
+        // implicit acquire wait. Offscreen transfer/compute setup can opt out.
+        // The caller must leave this true for the first image-consuming submission.
+        bool wait_for_swapchain = true;
     };
 
     class device {

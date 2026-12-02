@@ -377,6 +377,8 @@ namespace conduit::d3d12 {
         f.indexed_indirect = f.compute_dispatch = f.gpu_queue_waits = true;
         f.async_compute = options_.allow_async_compute;
         f.dedicated_copy_queue = true;
+        f.independent_copy_compute = queues_[1].queue && queues_[2].queue &&
+            queues_[1].queue.get() != queues_[2].queue.get();
         f.timestamp_queries = true;
         f.pipeline_cache_blob = static_cast<bool>(pipeline_library_);
         start_compile_threads();
@@ -399,6 +401,7 @@ namespace conduit::d3d12 {
         l.storage_buffer_alignment = 16;
         l.copy_row_pitch_alignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
         l.copy_offset_alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+        l.copy_image_granularity = {1, 1, 1};
         l.max_anisotropy = 16.0f;
         l.max_buffer_size = 1ull << 31;
         UINT64 freq = 0;

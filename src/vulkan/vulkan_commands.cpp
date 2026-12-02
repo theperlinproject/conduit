@@ -95,7 +95,7 @@ namespace conduit::vk {
                 fail("barrier on an unknown texture");
                 continue;
             }
-            if (device_.use_validator_)
+            if (device_.use_validator_ && (tb.src_queue == tb.dst_queue || queue_ == tb.src_queue))
                 device_.validator_.barrier(tb);
             const bool depth = (tex->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
             const state_use src = use_of(tb.before, queue_, depth);
@@ -111,15 +111,20 @@ namespace conduit::vk {
             b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             const uint32_t src_family = device_.queues_[static_cast<size_t>(tb.src_queue)].family;
             const uint32_t dst_family = device_.queues_[static_cast<size_t>(tb.dst_queue)].family;
-            if (src_family != dst_family && !tex->desc.cross_queue) {
+            const bool ownership = src_family != dst_family && !tex->desc.cross_queue;
+            if (ownership) {
                 b.srcQueueFamilyIndex = src_family;
                 b.dstQueueFamilyIndex = dst_family;
+            }
+            if (tb.src_queue != tb.dst_queue) {
                 if (queue_ == tb.src_queue) {
                     b.dstStageMask = 0;
                     b.dstAccessMask = 0;
                 } else {
                     b.srcStageMask = 0;
                     b.srcAccessMask = 0;
+                    // With no queue-family ownership transfer, the release already changed layout.
+                    if (!ownership) b.oldLayout = b.newLayout;
                 }
             }
             b.image = tex->image;

@@ -64,7 +64,9 @@ namespace conduit {
         gpu_draw_mode mode = gpu_draw_mode::fixed_slots;
         uint32_t groups_x = 1, groups_y = 1, groups_z = 1;
     };
-    // Compute pipeline and descriptors must already be bound. Outside rendering, on graphics queue.
+    // Compute pipeline and descriptors must already be bound. Outside rendering,
+    // on graphics or supported compute queue; caller ensures resource ownership
+    // and dependencies before and after a compute-queue job.
     // Fixed-slot shader must write EVERY slot, with zero index/instance count for culled draws.
     // Compact shader atomically increments count and must bounds-check writes against draws.count.
     // Compact mode clears the count before dispatch. Neither mode performs CPU readback.
@@ -104,6 +106,44 @@ namespace conduit {
         fence_op completion_{};
         device* owner_ = nullptr;
         bool pending_ = false, dedicated_ = false;
+    };
+
+    // A two-timeline frame dependency chain. Each timeline has one producer.
+    // Compute waits for the last graphics submission in the chain; the next
+    // graphics submission waits for compute. All shared resources must be
+    // queue-compatible or have explicit ownership/state handoffs. All accesses
+    // must be ordered by this chain. No inferred barriers or CPU waits.
+    // Use on the submission thread; shutdown requires an idle device.
+    class frame_compute_chain {
+    public:
+        frame_compute_chain() = default;
+        frame_compute_chain(const frame_compute_chain&) = delete;
+        frame_compute_chain& operator=(const frame_compute_chain&) = delete;
+        bool init(device& dev);
+        void shutdown();
+        bool enabled() const { return owner_ != nullptr; }
+        bool ready() const;
+        bool pending() const { return pending_; }
+        bool submit_compute(command_list& list);
+        // Accepts one additional dependency, such as a dedicated copy batch.
+        // Always submits the graphics list, even if the chain is disabled.
+        void submit_graphics(device& dev, command_list& list, fence_op extra = {}, bool wait_for_swapchain = true);
+        void submit_graphics(device& dev, std::span<command_list* const> lists, fence_op extra = {}, bool wait_for_swapchain = true);
+        // Explicit independent graphics work. Neither waits on nor replaces the
+        // pending compute result; the final join is still mandatory. Caller owns
+        // resource dependency analysis, including any swapchain usage.
+        bool submit_independent_graphics(device& dev, std::span<command_list* const> lists,
+                                         fence_op extra = {}, bool wait_for_swapchain = true);
+        // Release the shared terrain resources at the last consumer, before
+        // graphics-only postprocessing. The next submit_graphics is the tail;
+        // it does not move the compute dependency to the end of that tail.
+        bool submit_graphics_release(device& dev, std::span<command_list* const> lists,
+                                     fence_op extra = {}, bool wait_for_swapchain = true);
+    private:
+        device* owner_ = nullptr;
+        fence_handle graphics_, compute_;
+        uint64_t graphics_value_ = 0, compute_value_ = 0;
+        bool pending_ = false, released_ = false;
     };
 
     // Explicit fusion contract: these callbacks only record draw commands, do not end/begin rendering,
