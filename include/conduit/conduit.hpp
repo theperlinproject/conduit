@@ -5,3 +5,4 @@
 #include <conduit/shader_library.hpp>
 #include <conduit/vendor.hpp>
 #include <conduit/submission.hpp>
+#include <conduit/queue_graph.hpp>
