@@ -250,7 +250,7 @@ namespace conduit {
                 for (size_t i = 1; i < caps_.formats.size(); i++)
                     caps_.formats[i] = format_use::sampled | format_use::sampled_linear | format_use::color_target |
                                        format_use::blendable | format_use::depth_target | format_use::storage |
-                                       format_use::msaa;
+                                       format_use::msaa | format_use::vertex;
             }
 
             ~null_device() override { retire_.flush_all(); }

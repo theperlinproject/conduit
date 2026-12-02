@@ -49,6 +49,7 @@ namespace conduit {
         depth_target = 1u << 4,
         storage = 1u << 5,
         msaa = 1u << 6,
+        vertex = 1u << 7, // legal as a vertex-buffer attribute
     };
     constexpr format_use operator|(format_use a, format_use b) {
         return static_cast<format_use>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));

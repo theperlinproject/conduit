@@ -174,6 +174,8 @@ namespace conduit::d3d11 {
             UINT s = 0;
             device_->CheckFormatSupport(fm.view, &s);
             format_use use = format_use::none;
+            if (s & D3D11_FORMAT_SUPPORT_IA_VERTEX_BUFFER)
+                use = use | format_use::vertex;
             if (s & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)
                 use = use | format_use::sampled |
                       (is_integer_format(fmt) ? format_use::none : format_use::sampled_linear);

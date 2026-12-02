@@ -615,6 +615,8 @@ namespace conduit::vk {
             vkGetPhysicalDeviceFormatProperties(physical_, format_to_vk(f), &props);
             const VkFormatFeatureFlags o = props.optimalTilingFeatures;
             format_use use = format_use::none;
+            if (props.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)
+                use = use | format_use::vertex;
             if (o & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
                 use = use | format_use::sampled;
             if (o & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)

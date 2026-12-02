@@ -424,6 +424,8 @@ namespace conduit::d3d12 {
                 continue;
             format_use use = format_use::none;
             const UINT s1 = fs.Support1;
+            if (s1 & D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER)
+                use = use | format_use::vertex;
             UINT sample_bits = s1;
             if (fm.dsv != DXGI_FORMAT_UNKNOWN) {
                 D3D12_FEATURE_DATA_FORMAT_SUPPORT vs{fm.view};
