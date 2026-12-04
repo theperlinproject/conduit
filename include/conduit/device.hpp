@@ -3,6 +3,7 @@
 
 // Perlin and other WebGL clients can require this dedicated index-buffer contract.
 #define CONDUIT_WEBGL_INDEX_BUFFER_ABI 2
+#define CONDUIT_FRAME_SLOT_READINESS_ABI 1
 
 #include <functional>
 #include <memory>
@@ -195,6 +196,9 @@ namespace conduit {
         virtual present_mode get_present_mode() const = 0;
         virtual uint32_t image_count() const = 0;
         virtual bool is_hdr() const { return false; }
+        // Native vendor presentation must not compete with the DXGI waitable object.
+        virtual bool external_frame_pacing() const { return false; }
+        virtual bool vendor_interposed() const { return false; }
     };
 
     class command_list {
@@ -351,6 +355,11 @@ namespace conduit {
         virtual std::unique_ptr<swapchain> create_swapchain(const swapchain_desc& desc) = 0;
 
         // blocks until the frame that last used this slot has finished on the gpu
+        // Nonblocking snapshot for optional work (e.g. synthetic frames).
+        // nullopt means this backend does not expose readiness; true is not a
+        // guarantee that swapchain acquisition or presentation will not wait.
+        // Query on the frame-owning thread immediately before begin_frame.
+        virtual std::optional<bool> next_frame_ready() { return std::nullopt; }
         virtual void begin_frame() = 0;
         virtual void end_frame() = 0;
         virtual uint64_t frame_number() const = 0;

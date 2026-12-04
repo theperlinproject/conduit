@@ -223,6 +223,16 @@ static void test_swapchain() {
 }
 
 int main() {
+    {
+        auto dev = make_device();
+        const auto before = dev->frame_number();
+        CHECK(dev->next_frame_ready().value_or(false));
+        CHECK(dev->frame_number() == before);
+        dev->begin_frame();
+        dev->end_frame();
+        CHECK(dev->next_frame_ready().value_or(false));
+        CHECK(dev->frame_number() == before + 1);
+    }
     test_handle_generations();
     test_retire();
     test_copies();

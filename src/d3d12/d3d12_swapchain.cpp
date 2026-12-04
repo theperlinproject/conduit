@@ -50,7 +50,7 @@ namespace conduit::d3d12 {
 #endif
                 sd.Scaling = DXGI_SCALING_STRETCH;
                 sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-                sd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+                sd.Flags = (desc_.external_frame_pacing ? 0u : DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) |
                            (tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
                 winrt::com_ptr<IDXGISwapChain1> sc1;
                 const auto create_chain = [&]() {
@@ -178,6 +178,17 @@ namespace conduit::d3d12 {
             present_mode get_present_mode() const override { return present_mode_; }
             uint32_t image_count() const override { return image_count_; }
             bool is_hdr() const override { return hdr_; }
+            bool external_frame_pacing() const override {
+                return desc_.external_frame_pacing && !(flags_ & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+            }
+            bool vendor_interposed() const override {
+                // Streamline's documented query for the underlying native COM interface.
+                static constexpr GUID native_interface{0xadec44e2, 0x61f0, 0x45c3,
+                    {0xad, 0x9f, 0x1b, 0x37, 0x37, 0x92, 0x84, 0xff}};
+                winrt::com_ptr<IUnknown> underlying;
+                return chain_ && SUCCEEDED(chain_->QueryInterface(native_interface, underlying.put_void())) &&
+                       underlying.get() != nullptr;
+            }
 
         private:
             static std::string hex_string(uint32_t v) {
@@ -225,7 +236,7 @@ namespace conduit::d3d12 {
                     td.format = get_format();
                     td.usage = texture_usage::color_target |
                                (desc_.allow_sampling ? texture_usage::sampled : texture_usage::none) |
-                               texture_usage::copy_dst;
+                               texture_usage::copy_dst | texture_usage::copy_src;
                     textures_[i] = device_.wrap_swapchain_image(res.get(), td);
                     if (!textures_[i]) {
                         release_buffers();

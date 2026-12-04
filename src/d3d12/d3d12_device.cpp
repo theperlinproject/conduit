@@ -1488,6 +1488,15 @@ namespace conduit::d3d12 {
         ring_used_[s].store(0, std::memory_order_relaxed);
     }
 
+    std::optional<bool> device::next_frame_ready() {
+        if (in_frame_ || lost()) return false;
+        const auto next = static_cast<uint32_t>((frame_ + 1) % options_.frames_in_flight);
+        const auto done = completed();
+        for (size_t i = 0; i < queue_count; ++i)
+            if (done[i] < slot_serials_[next][i]) return false;
+        return true;
+    }
+
     void device::begin_frame() {
         if (in_frame_) {
             queue_serials now;

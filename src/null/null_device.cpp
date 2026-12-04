@@ -460,6 +460,7 @@ namespace conduit {
 
             std::unique_ptr<swapchain> create_swapchain(const swapchain_desc& desc) override;
 
+            std::optional<bool> next_frame_ready() override { return true; }
             void begin_frame() override {
                 frame_++;
                 retire_.collect(submitted_);

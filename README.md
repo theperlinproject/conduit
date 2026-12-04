@@ -218,3 +218,18 @@ See [GPU-driven submission and scheduling](docs/SUBMISSION_OPTIMIZATION.md) for 
 
 `.clang-format` and `.clang-tidy` define the house style: snake_case everywhere, a trailing underscore on private members,
 and no `k` prefix on constants.
+
+
+## Native frame generation
+
+See [native frame generation integration and validation](docs/native-frame-generation.md).
+
+### Optional frame-slot readiness
+
+`device::next_frame_ready()` reports whether the next frame's reusable resources are
+available without waiting for GPU fences, where supported (Vulkan, D3D12, Metal and Null).
+`std::nullopt` means readiness is unknown. A true result is not a guarantee that swapchain
+acquisition or presentation cannot block. Applications can use this hint to skip optional
+synthetic frames instead of competing with their real rendering work. The
+`CONDUIT_FRAME_SLOT_READINESS_ABI` macro identifies the interface; rebuild applications
+against this revision because the C++ virtual interface has changed.

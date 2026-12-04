@@ -588,6 +588,9 @@ namespace conduit {
         present_mode present = present_mode::fifo;
         bool hdr = false;
         bool allow_sampling = false;
+        // With a vendor-managed pacing path (Reflex), do not add a second DXGI
+        // frame-latency wait. The host must handle pacing in that case.
+        bool external_frame_pacing = false;
     };
 
     struct native_handles {

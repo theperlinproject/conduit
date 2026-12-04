@@ -918,6 +918,13 @@ namespace conduit::metal {
         return s;
     }
 
+    std::optional<bool> device::next_frame_ready() {
+        const uint64_t next = frame_ + 1;
+        const uint64_t behind = (std::max)(1u, options_.frames_in_flight);
+        return next <= behind || completed_->value.load(std::memory_order_acquire) >=
+            frame_serials_[(next - behind) % frame_serials_.size()];
+    }
+
     void device::begin_frame() {
         frame_++;
         const uint64_t behind = (std::max)(1u, options_.frames_in_flight);

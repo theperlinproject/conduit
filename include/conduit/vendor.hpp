@@ -78,6 +78,10 @@ namespace conduit::vendor {
         virtual bool resize(const upscale_desc& desc) = 0;
     };
 
+    // Matrices in camera_data are row-major, with temporal jitter supplied separately.
+    // Motion is current-to-previous, including camera AND dynamic geometry motion.
+    // Keep the tagged resources alive and unchanged through presentation; use the
+    // presenting graphics queue for subsequent reuse (or explicit SDK synchronization).
     struct hudless_inputs {
         texture_handle depth;
         state depth_state = state::shader_read_other;
@@ -89,20 +93,70 @@ namespace conduit::vendor {
         float jitter_x = 0, jitter_y = 0;
         float motion_scale_x = 1, motion_scale_y = 1;
         bool reset = false;
+        texture_handle ui_alpha; // optional, single-channel coverage [0, 1]
+        state ui_alpha_state = state::shader_read_other;
+        texture_handle ui_color_alpha; // optional, premultiplied RGB + alpha
+        state ui_color_alpha_state = state::shader_read_other;
+        // False for camera-only or estimated/incomplete object motion. Do not enable
+        // native FG with these inputs. This assertion is the caller's responsibility.
+        bool dense_motion = false;
+        bool motion_jittered = false;
+        bool motion_dilated = false;
+        float invalid_motion_value = 65504.0f;
     };
+
+    struct frame_gen_config {
+        uint32_t multiplier = 1;
+        uint32_t back_buffers = 0;
+        uint32_t width = 0, height = 0;
+        uint32_t motion_width = 0, motion_height = 0;
+        bool dynamic_resolution = false;
+        bool ui_recomposition = false;
+        bool vsync = false;
+        bool adaptive = true; // SDK auto mode may skip generation if slower.
+        bool dynamic_multiplier = false; // optional, only when the SDK reports support
+        float dynamic_target_fps = 0; // 0 = display refresh rate
+        bool operator==(const frame_gen_config&) const = default;
+    };
+
+    // CPU-side validation, also usable without the vendor SDK. This checks resource
+    // contracts, not the numerical correctness of the rendered motion field.
+    const char* validate_frame_gen_inputs(const device& dev, const frame_gen_config& config,
+                                          const hudless_inputs& inputs);
 
     struct frame_gen_state {
         bool active = false;
         uint32_t max_multiplier = 1;
         uint32_t presented_per_rendered_frame = 1;
         std::string status;
+        uint32_t min_dimension = 0;
+        bool vsync_supported = false;
+        bool dynamic_supported = false; // dynamic multi-frame generation, not dynamic resolution
+        uint64_t estimated_vram = 0;
+        uint32_t configured_multiplier = 1;
+        bool tagged = false;
     };
 
     class frame_generator {
     public:
         virtual ~frame_generator() = default;
         virtual bool set_multiplier(uint32_t multiplier, uint32_t back_buffers, uint32_t width, uint32_t height) = 0;
+        // Call configure before acquiring a new swapchain image. Recreate the
+        // swapchain on enable/disable or configuration changes as required by the SDK.
+        virtual bool configure(const frame_gen_config& config) {
+            return set_multiplier(config.multiplier, config.back_buffers, config.width, config.height);
+        }
+        // Use this entry point when attaching FG to a real swapchain. Reject
+        // native (non-proxy) chains, mismatched extents and double pacing.
+        bool configure_for_swapchain(const swapchain& chain, frame_gen_config config);
         virtual bool tag(command_list& list, const hudless_inputs& inputs) = 0;
+        // Call before every actual present (including menu/skipped frames).
+        // False means an unsafe present: do not present on the FG swapchain.
+        virtual bool prepare_present() { return suspend(); }
+        // Suspend before presenting a menu, skipped frame, resize, or invalid scene.
+        virtual bool suspend() { return set_multiplier(1, 0, 0, 0); }
+        // SDK counts presentations since the previous state query. Call once per real
+        // present on the presentation thread; read the cached result for other uses.
         virtual frame_gen_state state() = 0;
     };
 
@@ -148,6 +202,11 @@ namespace conduit::vendor {
     class session {
     public:
         virtual ~session() = default;
+        // Start before creating the graphics instance; keep the session alive until
+        // after destruction of all interposed swapchains/devices/instances.
+        // Stop presentation and drain GPU work, release feature objects, call
+        // shutdown while the graphics device is still alive, then destroy the
+        // interposed objects before destroying the session itself.
         static std::unique_ptr<session> begin(api api, const session_request& request, vendor_hooks& hooks,
                                               std::string* log);
 

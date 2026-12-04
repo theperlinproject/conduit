@@ -459,6 +459,7 @@ namespace conduit::d3d12 {
         void submit(queue_type queue, const submit_desc& desc) override;
         std::unique_ptr<conduit::swapchain> create_swapchain(const swapchain_desc& desc) override;
 
+        std::optional<bool> next_frame_ready() override;
         void begin_frame() override;
         void end_frame() override;
         uint64_t frame_number() const override { return frame_; }
