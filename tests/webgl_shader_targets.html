@@ -1,0 +1,55 @@
+<!doctype html><meta charset="utf-8"><title>Conduit WebGL shader target regression</title>
+<canvas width="16" height="16"></canvas><pre id="result">RUNNING</pre>
+<script>
+(function(){
+const result=document.querySelector('#result');
+let checks=0;
+const assert=(v,m)=>{++checks;if(!v)throw Error(m);};
+try {
+  const gl=document.querySelector('canvas').getContext('webgl2');
+  assert(!!gl,'WebGL2 required');
+  const error=label=>assert(gl.getError()===gl.NO_ERROR,label);
+  const complete=target=>assert(gl.checkFramebufferStatus(target)===gl.FRAMEBUFFER_COMPLETE,'complete framebuffer');
+  const texture=(format)=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texStorage2D(gl.TEXTURE_2D,1,format,16,16);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);return t;};
+  const source=gl.createFramebuffer(),dest=gl.createFramebuffer();
+  const attach=(read,t,point,depth)=>{
+    const target=read?gl.READ_FRAMEBUFFER:gl.DRAW_FRAMEBUFFER, fbo=read?source:dest;
+    gl.bindFramebuffer(target,fbo);
+    for(const a of [gl.COLOR_ATTACHMENT0,gl.DEPTH_ATTACHMENT,gl.STENCIL_ATTACHMENT])gl.framebufferTexture2D(target,a,gl.TEXTURE_2D,null,0);
+    gl.framebufferTexture2D(target,point,gl.TEXTURE_2D,t,0);
+    const buffer=depth?gl.NONE:gl.COLOR_ATTACHMENT0;
+    if(read){gl.readBuffer(buffer);const saved=gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,fbo);gl.drawBuffers([buffer]);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,saved);}
+    else{gl.drawBuffers([buffer]);const saved=gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,fbo);gl.readBuffer(buffer);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,saved);}
+    complete(target);error('scratch attachment');
+  };
+  for(const [format,point,depth] of [[gl.DEPTH_COMPONENT32F,gl.DEPTH_ATTACHMENT,true],[gl.RGBA8,gl.COLOR_ATTACHMENT0,false],[gl.DEPTH24_STENCIL8,gl.DEPTH_STENCIL_ATTACHMENT,true],[gl.RGBA8,gl.COLOR_ATTACHMENT0,false]]){
+    attach(true,texture(format),point,depth);attach(false,texture(format),point,depth);
+    const mask=depth?(gl.DEPTH_BUFFER_BIT|(format===gl.DEPTH24_STENCIL8?gl.STENCIL_BUFFER_BIT:0)):gl.COLOR_BUFFER_BIT;
+    gl.blitFramebuffer(0,0,16,16,0,0,16,16,mask,gl.NEAREST);error('alternating depth/color blit');
+  }
+  const ext=gl.getExtension('OES_draw_buffers_indexed');
+  let blend='extension unavailable';
+  if(ext){
+    const fb=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
+    for(let i=0;i<2;i++)gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0+i,gl.TEXTURE_2D,texture(gl.RGBA8),0);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.COLOR_ATTACHMENT1]);complete(gl.FRAMEBUFFER);
+    const shader=(type,src)=>{const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);assert(gl.getShaderParameter(s,gl.COMPILE_STATUS),gl.getShaderInfoLog(s));return s;};
+    const p=gl.createProgram();gl.attachShader(p,shader(gl.VERTEX_SHADER,'#version 300 es\nvoid main(){gl_Position=vec4(float((gl_VertexID<<1)&2)*2.-1.,float(gl_VertexID&2)*2.-1.,0.,1.);}'));
+    gl.attachShader(p,shader(gl.FRAGMENT_SHADER,'#version 300 es\nprecision highp float;layout(location=0)out vec4 c;layout(location=1)out vec4 n;void main(){c=vec4(1.,0.,0.,0.5);n=vec4(0.,1.,0.,0.5);}'));
+    gl.linkProgram(p);assert(gl.getProgramParameter(p,gl.LINK_STATUS),gl.getProgramInfoLog(p));gl.useProgram(p);
+    gl.viewport(0,0,16,16);gl.clearColor(0,0,1,1);gl.clear(gl.COLOR_BUFFER_BIT);
+    ext.enableiOES(gl.BLEND,0);ext.disableiOES(gl.BLEND,1);
+    ext.blendFuncSeparateiOES(0,gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ZERO);
+    ext.blendEquationSeparateiOES(0,gl.FUNC_ADD,gl.FUNC_ADD);
+    ext.colorMaskiOES(0,true,true,true,true);ext.colorMaskiOES(1,true,true,true,true);
+    gl.drawArrays(gl.TRIANGLES,0,3);error('independent blend draw');
+    const rgba=new Uint8Array(4);gl.readBuffer(gl.COLOR_ATTACHMENT0);gl.readPixels(8,8,1,1,gl.RGBA,gl.UNSIGNED_BYTE,rgba);
+    assert(Math.abs(rgba[0]-128)<=1&&Math.abs(rgba[2]-128)<=1,'scene color blended');
+    gl.readBuffer(gl.COLOR_ATTACHMENT1);gl.readPixels(8,8,1,1,gl.RGBA,gl.UNSIGNED_BYTE,rgba);
+    assert(rgba[0]===0&&rgba[1]===255&&rgba[2]===0,'material target not blended');
+    error('independent blend readback');blend='independent blend passed';
+  }
+  result.textContent='PASS '+checks+' checks; '+blend;
+}catch(e){result.textContent='FAIL '+checks+' checks: '+e.stack;}
+})();
+</script>

@@ -190,9 +190,16 @@ namespace conduit::gles {
             gl_.glDrawElementsBaseVertex && gl_.glDrawElementsInstancedBaseVertex;
         features_.storage_images = level >= 31 && gl_.glBindImageTexture && gl_.glMemoryBarrier;
         features_.indexed_blend =
+#ifndef __EMSCRIPTEN__
             (level >= 32 || ext("GL_EXT_draw_buffers_indexed") || ext("GL_OES_draw_buffers_indexed")) &&
+#endif
             gl_.glBlendFuncSeparatei && gl_.glBlendEquationSeparatei && gl_.glColorMaski && gl_.glEnablei &&
             gl_.glDisablei;
+#ifdef __EMSCRIPTEN__
+        // Web context exposes these pointers only after getExtension succeeded.
+        std::fprintf(stderr, "[gles] WebGL independent color-buffer blending: %s\n",
+                     features_.indexed_blend ? "enabled" : "unavailable");
+#endif
         features_.copy_image =
             (level >= 32 || ext("GL_EXT_copy_image") || ext("GL_OES_copy_image")) && gl_.glCopyImageSubData;
         features_.debug_groups = (level >= 32 || ext("GL_KHR_debug")) && gl_.glPushDebugGroup && gl_.glPopDebugGroup;

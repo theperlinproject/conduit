@@ -929,9 +929,10 @@ namespace conduit::gles {
                     depth ? (has_stencil(t.desc.format) ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT)
                           : GL_COLOR_ATTACHMENT0;
                 // clear the attachment points that could be left from an earlier use
-                for (const GLenum other : {GL_COLOR_ATTACHMENT0, GL_DEPTH_STENCIL_ATTACHMENT})
-                    if (other != point)
-                        gl_.glFramebufferTexture2D(target, other, GL_TEXTURE_2D, 0, 0);
+                // DEPTH_STENCIL_ATTACHMENT aliases depth and stencil on WebGL. Detach
+                // both individually so a previous depth-only copy cannot leave stale state.
+                for (const GLenum other : {GL_COLOR_ATTACHMENT0, GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT})
+                    gl_.glFramebufferTexture2D(target, other, GL_TEXTURE_2D, 0, 0);
                 if (t.renderbuffer)
                     gl_.glFramebufferRenderbuffer(target, point, GL_RENDERBUFFER, t.gl);
                 else if (t.target == GL_TEXTURE_2D)
@@ -942,11 +943,23 @@ namespace conduit::gles {
                 else
                     gl_.glFramebufferTextureLayer(target, point, t.gl, static_cast<GLint>(mip),
                                                   static_cast<GLint>(layer));
+                const GLenum buffer = depth ? GL_NONE : GL_COLOR_ATTACHMENT0;
+                // A depth-only FBO must not select an absent color attachment. Read
+                // and draw selections are framebuffer state, not binding-point state.
                 if (read) {
-                    gl_.glReadBuffer(depth ? GL_NONE : GL_COLOR_ATTACHMENT0);
+                    gl_.glReadBuffer(buffer);
+                    const GLuint saved = cache_.draw_framebuffer;
+                    dev_.bind_framebuffer(GL_DRAW_FRAMEBUFFER, dev_.scratch_framebuffer(true));
+                    gl_.glDrawBuffers(1, &buffer);
+                    if (saved != ~0u)
+                        dev_.bind_framebuffer(GL_DRAW_FRAMEBUFFER, saved);
                 } else {
-                    const GLenum buffers = depth ? GL_NONE : GL_COLOR_ATTACHMENT0;
-                    gl_.glDrawBuffers(1, &buffers);
+                    gl_.glDrawBuffers(1, &buffer);
+                    const GLuint saved = cache_.read_framebuffer;
+                    dev_.bind_framebuffer(GL_READ_FRAMEBUFFER, dev_.scratch_framebuffer(false));
+                    gl_.glReadBuffer(buffer);
+                    if (saved != ~0u)
+                        dev_.bind_framebuffer(GL_READ_FRAMEBUFFER, saved);
                 }
             }
 
@@ -954,8 +967,8 @@ namespace conduit::gles {
                 for (const bool read : {true, false}) {
                     const GLenum target = read ? GL_READ_FRAMEBUFFER : GL_DRAW_FRAMEBUFFER;
                     dev_.bind_framebuffer(target, dev_.scratch_framebuffer(read));
-                    gl_.glFramebufferTexture2D(target, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-                    gl_.glFramebufferTexture2D(target, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+                    for (const GLenum point : {GL_COLOR_ATTACHMENT0, GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT})
+                        gl_.glFramebufferTexture2D(target, point, GL_TEXTURE_2D, 0, 0);
                 }
             }
 

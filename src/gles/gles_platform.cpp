@@ -92,6 +92,27 @@ namespace conduit::gles {
                 return 0;
             }
         });
+        // The extension is a WebGL object, not a core ES 3.0 entry point. Cache it on
+        // the current context, never on the process (multiple contexts can exist).
+        EM_JS(int, conduit_web_enable_indexed_blend, (), {
+            GLctx.conduitIndexedBlend = GLctx.getExtension('OES_draw_buffers_indexed');
+            return GLctx.conduitIndexedBlend ? 1 : 0;
+        });
+        EM_JS(void, conduit_web_blend_func_i, (GLuint index, GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha), {
+            GLctx.conduitIndexedBlend.blendFuncSeparateiOES(index, srcRGB, dstRGB, srcAlpha, dstAlpha);
+        });
+        EM_JS(void, conduit_web_blend_equation_i, (GLuint index, GLenum rgb, GLenum alpha), {
+            GLctx.conduitIndexedBlend.blendEquationSeparateiOES(index, rgb, alpha);
+        });
+        EM_JS(void, conduit_web_color_mask_i, (GLuint index, GLboolean r, GLboolean g, GLboolean b, GLboolean a), {
+            GLctx.conduitIndexedBlend.colorMaskiOES(index, !!r, !!g, !!b, !!a);
+        });
+        EM_JS(void, conduit_web_enable_i, (GLenum target, GLuint index), {
+            GLctx.conduitIndexedBlend.enableiOES(target, index);
+        });
+        EM_JS(void, conduit_web_disable_i, (GLenum target, GLuint index), {
+            GLctx.conduitIndexedBlend.disableiOES(target, index);
+        });
         // clang-format on
 
         class web_surface final : public gl_surface {
@@ -159,6 +180,7 @@ namespace conduit::gles {
                                                          "EXT_float_blend"};
                 for (const char* name : extensions)
                     emscripten_webgl_enable_extension(context_, name);
+                indexed_blend_ = conduit_web_enable_indexed_blend() != 0;
                 return true;
             }
 
@@ -166,7 +188,21 @@ namespace conduit::gles {
                 return emscripten_webgl_make_context_current(context_) == EMSCRIPTEN_RESULT_SUCCESS;
             }
             void release() override {}
-            void* get_proc(const char*) override { return nullptr; }
+            void* get_proc(const char* name) override {
+                if (!indexed_blend_)
+                    return nullptr;
+                if (std::strcmp(name, "glBlendFuncSeparatei") == 0)
+                    return reinterpret_cast<void*>(&conduit_web_blend_func_i);
+                if (std::strcmp(name, "glBlendEquationSeparatei") == 0)
+                    return reinterpret_cast<void*>(&conduit_web_blend_equation_i);
+                if (std::strcmp(name, "glColorMaski") == 0)
+                    return reinterpret_cast<void*>(&conduit_web_color_mask_i);
+                if (std::strcmp(name, "glEnablei") == 0)
+                    return reinterpret_cast<void*>(&conduit_web_enable_i);
+                if (std::strcmp(name, "glDisablei") == 0)
+                    return reinterpret_cast<void*>(&conduit_web_disable_i);
+                return nullptr;
+            }
             std::unique_ptr<gl_surface> create_surface(const native_window& window, uint32_t, uint32_t) override {
                 return std::make_unique<web_surface>(static_cast<const char*>(window.window));
             }
@@ -174,6 +210,7 @@ namespace conduit::gles {
 
         private:
             EMSCRIPTEN_WEBGL_CONTEXT_HANDLE context_ = 0;
+            bool indexed_blend_ = false;
         };
     }
 

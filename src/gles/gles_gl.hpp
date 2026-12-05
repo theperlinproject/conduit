@@ -252,11 +252,15 @@ namespace conduit::gles {
             return ok;
         }
 #else
-        // WebGL 2 through Emscripten: the functions are linked in, and the optional ones do not exist
-        bool load(const std::function<void*(const char*)>&) {
+        // WebGL 2 core entry points are linked; the context provides optional
+        // browser extension shims only when the extension was successfully enabled.
+        bool load(const std::function<void*(const char*)>& get_proc) {
 #define CONDUIT_GLES_LOAD_STATIC(fn) fn = &::fn;
             CONDUIT_GLES_CORE(CONDUIT_GLES_LOAD_STATIC)
 #undef CONDUIT_GLES_LOAD_STATIC
+#define CONDUIT_GLES_LOAD_WEB_OPTIONAL(fn, ret, args) fn = reinterpret_cast<decltype(fn)>(get_proc(#fn));
+            CONDUIT_GLES_OPTIONAL(CONDUIT_GLES_LOAD_WEB_OPTIONAL)
+#undef CONDUIT_GLES_LOAD_WEB_OPTIONAL
             return true;
         }
 #endif
