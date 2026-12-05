@@ -14,12 +14,19 @@ run the existing tests. `CONDUIT_HAS_UWP=1` is a public target definition.
 CoreWindow, retained by the swapchain. This differs from the desktop HWND
 contract; no `native_window` layout change is needed. The caller owns window
 activation, application suspension, resize notifications, device loss recovery,
-and shutdown. The backend uses `CreateSwapChainForCoreWindow` with flip
-sequential presentation, no desktop tearing flag or HWND association, and
-waitable frame latency when supported. If creation fails, it can retry without
-the optional waitable flag, and then use the existing SDR format fallback if
-HDR is unsupported. A failed resize can be retried without a null-chain
-dereference. Desktop HWND presentation retains its original flip-discard path.
+and shutdown. The backend uses `CreateSwapChainForCoreWindow`. It prefers flip discard and
+falls back to flip sequential on runtimes that reject it. DXGI tearing support
+is queried at runtime; unsupported optional flags are removed in order of
+preference, retaining tearing before waitable pacing. External pacing is
+honored. The swapchain may have a waitable object for FIFO mode, but immediate
+and mailbox modes skip the explicit display-paced wait. Immediate mode uses
+`Present(0, DXGI_PRESENT_ALLOW_TEARING)` when supported and falls back to
+`Present(0, 0)` if the runtime rejects the tearing present flag. The negotiated
+creation flags remain unchanged for resize. The existing per-frame GPU fences
+remain in effect. The selected flip model, flags and initial mode are logged to
+stderr at creation. The compositor, driver and display can still limit actual
+presentation throughput. The SDR format fallback and resize recovery remain
+available. Desktop HWND presentation retains its original behavior.
 
 ## OS integration
 

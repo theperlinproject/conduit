@@ -3,6 +3,10 @@
 #include "d3d12/d3d12_convert.hpp"
 
 #include <algorithm>
+#if defined(CONDUIT_HAS_UWP)
+#include "d3d12/uwp_presentation_policy.hpp"
+#include <cstdio>
+#endif
 
 namespace conduit::d3d12 {
     namespace {
@@ -29,11 +33,7 @@ namespace conduit::d3d12 {
                 height_ = desc_.height;
                 present_mode_ = desc_.present;
                 image_count_ = std::clamp(desc_.image_count, 2u, 8u);
-#if defined(CONDUIT_HAS_UWP)
-                tearing_ = false;
-#else
                 tearing_ = device_.instance_info().tearing;
-#endif
                 hdr_ = false;
 
                 DXGI_SWAP_CHAIN_DESC1 sd{};
@@ -43,11 +43,7 @@ namespace conduit::d3d12 {
                 sd.SampleDesc.Count = 1;
                 sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | (desc_.allow_sampling ? DXGI_USAGE_SHADER_INPUT : 0);
                 sd.BufferCount = image_count_;
-#if defined(CONDUIT_HAS_UWP)
-                sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-#else
                 sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-#endif
                 sd.Scaling = DXGI_SCALING_STRETCH;
                 sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
                 sd.Flags = (desc_.external_frame_pacing ? 0u : DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) |
@@ -65,13 +61,17 @@ namespace conduit::d3d12 {
                 };
                 const auto try_format = [&]() {
 #if defined(CONDUIT_HAS_UWP)
-                    // Some runtime/driver combinations do not expose a waitable presentation queue.
-                    // Retry the same format without this optional flag before considering SDR fallback.
-                    sd.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-                    HRESULT result = create_chain();
-                    if (FAILED(result)) {
-                        sd.Flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+                    const auto choices = uwp_presentation::candidates(desc_.external_frame_pacing,
+                                                                        device_.instance_info().tearing);
+                    HRESULT result = E_FAIL;
+                    for (std::size_t i = 0; i < choices.count; ++i) {
+                        const auto choice = choices.options[i];
+                        sd.Flags = (choice.waitable ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u) |
+                                   (choice.tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+                        sd.SwapEffect = choice.discard ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
                         result = create_chain();
+                        if (SUCCEEDED(result) || result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET)
+                            return result;
                     }
                     return result;
 #else
@@ -88,6 +88,7 @@ namespace conduit::d3d12 {
                     return false;
                 }
                 flags_ = sd.Flags;
+                tearing_ = (flags_ & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
                 format_ = sd.Format;
                 chain_ = sc1.try_as<IDXGISwapChain3>();
                 if (!chain_)
@@ -107,6 +108,13 @@ namespace conduit::d3d12 {
                         hdr_ = SUCCEEDED(chain_->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709));
                     }
                 }
+#if defined(CONDUIT_HAS_UWP)
+                std::fprintf(stderr, "[conduit] CoreWindow swapchain: %s, buffers=%u, tearing=%s, waitable=%s, mode=%s\n",
+                             sd.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD ? "flip-discard" : "flip-sequential",
+                             image_count_, tearing_ ? "yes" : "no", waitable_ ? "yes" : "no",
+                             present_mode_ == present_mode::fifo ? "fifo" :
+                             present_mode_ == present_mode::immediate ? "immediate" : "mailbox");
+#endif
                 return wrap_buffers();
             }
 
@@ -121,7 +129,12 @@ namespace conduit::d3d12 {
                     return false;
                 if (!chain_)
                     return false;
+#if defined(CONDUIT_HAS_UWP)
+                if (uwp_presentation::wait_for_display(present_mode_, desc_.external_frame_pacing,
+                                                       acquired_, static_cast<bool>(waitable_)))
+#else
                 if (!acquired_ && waitable_)
+#endif
                     WaitForSingleObjectEx(waitable_.get(), 1000, FALSE);
                 const UINT index = chain_->GetCurrentBackBufferIndex();
                 if (index >= textures_.size() || !textures_[index])
@@ -147,6 +160,14 @@ namespace conduit::d3d12 {
                 {
                     std::lock_guard lock(device_.direct_queue().mutex);
                     hr = chain_->Present(interval, flags_out);
+#if defined(CONDUIT_HAS_UWP)
+                    if (hr == DXGI_ERROR_INVALID_CALL && flags_out == DXGI_PRESENT_ALLOW_TEARING) {
+                        // Keep flags_ unchanged: ResizeBuffers must retain the creation flags.
+                        tearing_ = false;
+                        std::fprintf(stderr, "[conduit] CoreWindow tearing rejected; using Present(0, 0)\n");
+                        hr = chain_->Present(0, 0);
+                    }
+#endif
                 }
                 device_.check_removed(hr, "Present");
                 if (FAILED(hr) && hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET)

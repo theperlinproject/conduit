@@ -4,6 +4,9 @@ function(conduit_test name)
     target_include_directories(${name} PRIVATE "${PROJECT_SOURCE_DIR}/src")
 endfunction()
 
+conduit_test(uwp_presentation_policy_test)
+add_test(NAME uwp_presentation_policy_test COMMAND uwp_presentation_policy_test)
+
 conduit_test(null_selftest)
 add_test(NAME null_selftest COMMAND null_selftest)
 conduit_test(webgl_buffer_policy_test)

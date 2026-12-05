@@ -91,13 +91,12 @@ namespace conduit::d3d12 {
                                                state_->factory.put_void())))
                     return false;
 
-#if !defined(CONDUIT_HAS_UWP)
+                // CoreWindow can use tearing when the runtime advertises it.
                 const auto f5 = state_->factory.try_as<IDXGIFactory5>();
                 BOOL tearing = FALSE;
                 if (f5 &&
                     SUCCEEDED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing))))
                     state_->tearing = tearing != FALSE;
-#endif
 
                 enumerate_adapters();
                 return true;
