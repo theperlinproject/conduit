@@ -318,6 +318,19 @@ static void test_host_shapes_threads() {
     const render_profile page = choose_profile(machine({web}), u, {}, browser);
     CHECK(page.record_threads == 1 && !page.async_pipelines && page.pipeline_threads == 1);
     CHECK(page.find("parallel recording")->state == render_profile::verdict::unavailable);
+    auto gl = make(api::gles, 0, "Intel UHD", vendor_id::intel, adapter_type::integrated, 0, 8);
+    web.adapter = make(api::webgpu, 0, "Intel WebGPU", vendor_id::intel, adapter_type::unknown, 0).adapter;
+    web.have_caps = true;
+    web.caps.adapter = web.adapter;
+    web.caps.features.compute_dispatch = true;
+    CHECK(choose_profile(machine({gl, web}), {}, {}, browser).api == api::webgpu);
+    user_choice forceGl;
+    forceGl.api = api::gles;
+    CHECK(choose_profile(machine({gl, web}), forceGl, {}, browser).api == api::gles);
+    std::vector<known_failure> failures;
+    record_failure(failures, web.adapter);
+    record_failure(failures, web.adapter);
+    CHECK(choose_profile(machine({gl, web}), {}, failures, browser).api == api::gles);
 }
 
 static void test_explained() {

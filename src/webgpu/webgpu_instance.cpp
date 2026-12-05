@@ -6,6 +6,24 @@
 
 #if defined(__EMSCRIPTEN__)
 #include <emscripten/emscripten.h>
+EM_JS(int, conduit_webgpu_available, (), {
+    return Module['preinitializedWebGPUDevice'] && !Module['perlinWebGpuLost'] ? 1 : 0;
+});
+EM_JS(int, conduit_webgpu_canvas_format, (), {
+    return navigator.gpu.getPreferredCanvasFormat() === 'bgra8unorm' ? 1 : 0;
+});
+EM_JS(void, conduit_webgpu_mark_used, (), { Module['perlinWebGpuUsed'] = true; });
+EM_JS(void, conduit_webgpu_adapter_name, (char* dest, int capacity), {
+    stringToUTF8((Module['perlinWebGpuInfo'] || {}).name || 'Browser WebGPU', dest, capacity);
+});
+EM_JS(int, conduit_webgpu_vendor, (), {
+    var vendor = ((Module['perlinWebGpuInfo'] || {}).vendor || '').toLowerCase();
+    if (vendor.includes('intel')) return 0x8086;
+    if (vendor.includes('nvidia')) return 0x10de;
+    if (vendor.includes('amd')) return 0x1002;
+    if (vendor.includes('apple')) return 0x106b;
+    return 0;
+});
 extern "C" {
 WGPUDevice emscripten_webgpu_get_device(void);
 }
@@ -104,6 +122,15 @@ namespace conduit::webgpu {
             }
 
             bool init() {
+#if defined(__EMSCRIPTEN__)
+                // Emdawn imports the JS device but does not provide a native
+                // adapter handle. The canvas format is selected by the browser.
+                WGPUTextureFormat chosen = conduit_webgpu_canvas_format() ? WGPUTextureFormat_BGRA8Unorm : WGPUTextureFormat_RGBA8Unorm;
+                usage_ = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
+                sampled_ = allow_sampling_;
+                if (sampled_) usage_ |= WGPUTextureUsage_TextureBinding;
+                present_modes_ = {WGPUPresentMode_Fifo};
+#else
                 WGPUSurfaceCapabilities caps{};
                 if (wgpuSurfaceGetCapabilities(surface_.get(), device_.adapter(), &caps) != WGPUStatus_Success ||
                     !caps.formatCount) {
@@ -128,6 +155,7 @@ namespace conduit::webgpu {
                     usage_ |= WGPUTextureUsage_TextureBinding;
                 present_modes_.assign(caps.presentModes, caps.presentModes + caps.presentModeCount);
                 wgpuSurfaceCapabilitiesFreeMembers(caps);
+#endif
 
                 native_ = chosen;
                 format_ = from_texture_format(chosen);
@@ -299,12 +327,16 @@ namespace conduit::webgpu {
 
             bool init() {
 #if defined(__EMSCRIPTEN__)
+                if (!conduit_webgpu_available()) return false;
                 instance_ = owned<WGPUInstance>(wgpuCreateInstance(nullptr));
                 if (!instance_)
                     return false;
                 adapter_info info;
                 info.api = api::webgpu;
-                info.name = "Browser WebGPU";
+                char name[256]{};
+                conduit_webgpu_adapter_name(name, sizeof(name));
+                info.name = name;
+                info.vendor_id = static_cast<uint32_t>(conduit_webgpu_vendor());
                 infos_.push_back(info);
                 return true;
 #else
@@ -356,6 +388,7 @@ namespace conduit::webgpu {
                 if (opts.adapter_index >= infos_.size())
                     return nullptr;
 #if defined(__EMSCRIPTEN__)
+                if (!conduit_webgpu_available()) return nullptr;
                 WGPUDevice raw = emscripten_webgpu_get_device();
                 if (!raw)
                     return nullptr;
@@ -422,6 +455,9 @@ namespace conduit::webgpu {
     }
 
     std::unique_ptr<conduit::swapchain> webgpu_device::create_swapchain(const swapchain_desc& desc) {
+#ifdef __EMSCRIPTEN__
+        conduit_webgpu_mark_used();
+#endif
         owned<WGPUSurface> surface = create_surface(inst(), desc.window);
         if (!surface) {
             report_error("CreateSwapchain: could not create a surface for this window");

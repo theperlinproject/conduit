@@ -548,6 +548,13 @@ namespace conduit::webgpu {
 #endif
     }
 
+    std::optional<bool> webgpu_device::next_frame_ready() {
+        const uint64_t depth = (std::max)(1u, options_.frames_in_flight);
+        const uint64_t next = frame_ + 1;
+        if (next <= depth) return true;
+        return wait_fence(frame_fence_, next - depth, 0);
+    }
+
     void webgpu_device::begin_frame() {
         frame_++;
         {

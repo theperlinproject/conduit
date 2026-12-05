@@ -297,6 +297,12 @@ namespace conduit {
             }
             if (!options.read_caps || probe.candidates.size() == first)
                 continue;
+#if defined(__EMSCRIPTEN__)
+            // GLES device creation acquires the real canvas. The lightweight
+            // probe_gl already used a separate canvas; keep the game canvas free.
+            if (api == conduit::api::gles)
+                continue;
+#endif
             size_t best = first;
             for (size_t i = first; i < probe.candidates.size(); i++)
                 if (probe.candidates[i].score > probe.candidates[best].score)
@@ -436,6 +442,14 @@ namespace conduit {
             c.score = score_terms(c, windows, apple, &c.terms);
             if (c.score < -1e8)
                 continue;
+            // Browser WebGPU candidates are admitted only after a hardware
+            // device and canvas smoke test. Prefer the modern backend while
+            // still honoring explicit choices and failure history.
+            if (system.browser() && c.adapter.api == api::webgpu && c.have_caps &&
+                c.caps.features.compute_dispatch && !is_software(c.adapter)) {
+                c.score += 250;
+                c.terms.push_back({250, "validated hardware WebGPU for browser workloads"});
+            }
             std::string driver_note;
             if (driver_adjust(c.adapter, windows, apple, &driver_note) != 0.0 && !driver_note.empty())
                 c.notes.push_back(driver_note);
