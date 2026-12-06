@@ -1,5 +1,6 @@
 #include <conduit/device.hpp>
 #include <cstdio>
+#include <cstring>
 
 using namespace conduit;
 
@@ -21,6 +22,14 @@ int main() {
         invalid.push_constant_stages = shader_stage::compute;
         if (dev->caps().limits.max_push_constant_bytes != 0 || dev->create_pipeline_layout(invalid))
             return 1;
+        const char bad[] = "var<uniform> push_0: vec4<f32>; @compute @workgroup_size(1) fn main() {}";
+        shader_desc badDesc{};
+        badDesc.format = shader_format::wgsl;
+        badDesc.stage = shader_stage::compute;
+        badDesc.code = std::span(reinterpret_cast<const uint8_t*>(bad), sizeof(bad) - 1);
+        badDesc.entry = "main";
+        badDesc.name = "unbound uniform regression";
+        if (dev->create_shader(badDesc)) return 10;
         const auto layout = dev->create_bind_layout({});
         if (!layout)
             return 2;

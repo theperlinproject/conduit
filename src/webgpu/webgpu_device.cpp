@@ -1,4 +1,5 @@
 #include "webgpu/webgpu_internal.hpp"
+#include "webgpu/wgsl_policy.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -355,6 +356,10 @@ namespace conduit::webgpu {
         s.entry = desc.entry ? desc.entry : "main";
         s.source =
             std::string(shader_prefix) + std::string(reinterpret_cast<const char*>(desc.code.data()), desc.code.size());
+        if (!wgsl_buffer_bindings_valid(s.source)) {
+            report_error("CreateShader: WGSL contains an unbound buffer or unsupported push constants");
+            return {};
+        }
         WGPUShaderSourceWGSL wgsl{};
         wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
         wgsl.code = view(s.source);

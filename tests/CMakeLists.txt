@@ -9,6 +9,8 @@ add_test(NAME uwp_presentation_policy_test COMMAND uwp_presentation_policy_test)
 
 conduit_test(null_selftest)
 add_test(NAME null_selftest COMMAND null_selftest)
+conduit_test(webgpu_wgsl_policy_test)
+add_test(NAME webgpu_wgsl_policy_test COMMAND webgpu_wgsl_policy_test)
 conduit_test(webgl_buffer_policy_test)
 add_test(NAME webgl_buffer_policy_test COMMAND webgl_buffer_policy_test)
 conduit_test(memory_scratch_test)
