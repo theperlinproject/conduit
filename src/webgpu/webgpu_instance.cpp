@@ -192,6 +192,19 @@ namespace conduit::webgpu {
                         wgpuTextureRelease(st.texture);
                     return false;
                 }
+#if defined(__EMSCRIPTEN__)
+                if (!st.texture || wgpuTextureGetWidth(st.texture) != width_ || wgpuTextureGetHeight(st.texture) != height_) {
+                    if (st.texture) {
+                        std::fprintf(stderr, "[webgpu] acquired canvas extent %ux%u, expected %ux%u; reconfiguring\n",
+                                     wgpuTextureGetWidth(st.texture), wgpuTextureGetHeight(st.texture), width_, height_);
+                        wgpuTextureRelease(st.texture);
+                    }
+                    needs_configure_ = true;
+                    return false;
+                }
+#else
+                if (!st.texture) return false;
+#endif
                 device_.set_surface_texture(handle_, st.texture);
                 out.texture = handle_;
                 out.index = 0;
@@ -252,7 +265,12 @@ namespace conduit::webgpu {
                 cfg.usage = usage_;
                 cfg.width = width_;
                 cfg.height = height_;
+#if defined(__EMSCRIPTEN__)
+                // The game canvas is opaque; post-processing alpha is not compositor transparency.
+                cfg.alphaMode = WGPUCompositeAlphaMode_Opaque;
+#else
                 cfg.alphaMode = WGPUCompositeAlphaMode_Auto;
+#endif
                 cfg.presentMode = mode;
                 wgpuSurfaceConfigure(surface_.get(), &cfg);
             }

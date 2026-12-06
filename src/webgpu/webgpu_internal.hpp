@@ -203,6 +203,8 @@ namespace conduit::webgpu {
         bind_layout_handle layout;
         std::vector<bind_group_entry> entries;
         bool per_frame = false;
+        bool external_texture = false;
+        uint64_t surface_epoch = 0;
         std::atomic<WGPUBindGroupLayout> first_layout{nullptr};
         owned<WGPUBindGroup> first;
         std::map<WGPUBindGroupLayout, owned<WGPUBindGroup>> others;
@@ -210,12 +212,14 @@ namespace conduit::webgpu {
         bind_group() = default;
         bind_group(bind_group&& o) noexcept
             : layout(o.layout), entries(std::move(o.entries)), per_frame(o.per_frame),
-              first_layout(o.first_layout.load(std::memory_order_relaxed)), first(std::move(o.first)),
+              external_texture(o.external_texture), surface_epoch(o.surface_epoch), first_layout(o.first_layout.load(std::memory_order_relaxed)), first(std::move(o.first)),
               others(std::move(o.others)) {}
         bind_group& operator=(bind_group&& o) noexcept {
             layout = o.layout;
             entries = std::move(o.entries);
             per_frame = o.per_frame;
+            external_texture = o.external_texture;
+            surface_epoch = o.surface_epoch;
             first_layout.store(o.first_layout.load(std::memory_order_relaxed), std::memory_order_relaxed);
             first = std::move(o.first);
             others = std::move(o.others);
@@ -521,6 +525,7 @@ namespace conduit::webgpu {
         std::mutex group_cache_mutex_;
         std::unordered_map<uint64_t, cached_group> group_cache_;
         uint64_t group_cache_frame_ = 0;
+        uint64_t surface_epoch_ = 1; // changes only at the surface/frame boundary
         std::mutex error_mutex_;
         std::string first_error_;
         bool has_feature_timestamp_ = false;

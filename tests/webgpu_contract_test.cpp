@@ -1,4 +1,5 @@
 #include <conduit/device.hpp>
+#include "webgpu/webgpu_internal.hpp"
 #include <cstdio>
 #include <cstring>
 
@@ -67,6 +68,50 @@ int main() {
         dev->destroy(persistent);
         dev->destroy(pipelineLayout);
         dev->destroy(layout);
+        auto& native = static_cast<webgpu::webgpu_device&>(*dev);
+        const auto surface = native.create_surface_texture(format::rgba8_unorm, 4, 4, true);
+        bind_layout_entry entry{};
+        entry.type = binding_type::sampled_texture;
+        entry.stages = shader_stage::fragment;
+        bind_layout_desc surfaceLayoutDesc{};
+        surfaceLayoutDesc.entries = std::span(&entry, 1);
+        const auto surfaceLayout = dev->create_bind_layout(surfaceLayoutDesc);
+        bind_group_entry binding{};
+        binding.texture.texture = surface;
+        bind_group_desc surfaceGroupDesc{};
+        surfaceGroupDesc.layout = surfaceLayout;
+        surfaceGroupDesc.entries = std::span(&binding, 1);
+        const auto surfaceGroup = dev->create_bind_group(surfaceGroupDesc);
+        WGPUBindGroupLayoutEntry ne{};
+        ne.visibility = WGPUShaderStage_Fragment;
+        ne.texture.sampleType = WGPUTextureSampleType_Float;
+        ne.texture.viewDimension = WGPUTextureViewDimension_2D;
+        WGPUBindGroupLayoutDescriptor nld{};
+        nld.entryCount = 1;
+        nld.entries = &ne;
+        webgpu::native_set ns;
+        ns.layout = webgpu::owned<WGPUBindGroupLayout>(wgpuDeviceCreateBindGroupLayout(native.dev(), &nld));
+        ns.entries.push_back({entry, false, false});
+        WGPUTextureDescriptor td{};
+        td.dimension = WGPUTextureDimension_2D;
+        td.size = {4, 4, 1};
+        td.format = WGPUTextureFormat_RGBA8Unorm;
+        td.mipLevelCount = td.sampleCount = 1;
+        td.usage = WGPUTextureUsage_TextureBinding;
+        native.set_surface_texture(surface, wgpuDeviceCreateTexture(native.dev(), &td));
+        auto first = native.native_group_for(surfaceGroup, ns);
+        if (!first) return 11;
+        wgpuBindGroupAddRef(first);
+        native.set_surface_texture(surface, wgpuDeviceCreateTexture(native.dev(), &td));
+        auto second = native.native_group_for(surfaceGroup, ns);
+        const bool refreshed = second && second != first;
+        wgpuBindGroupRelease(first);
+        if (!refreshed) return 12;
+        native.set_surface_texture(surface, nullptr);
+        if (native.native_group_for(surfaceGroup, ns)) return 13;
+        dev->destroy(surfaceGroup);
+        dev->destroy(surfaceLayout);
+        dev->destroy(surface);
         dev->wait_idle();
         std::puts("WebGPU: unsupported push layouts rejected; transient groups reclaimed");
         return 0;

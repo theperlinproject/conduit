@@ -391,6 +391,12 @@ namespace conduit::webgpu {
         g.layout = desc.layout;
         g.entries.assign(desc.entries.begin(), desc.entries.end());
         g.per_frame = desc.per_frame;
+        for (const auto& e : g.entries)
+            if (e.texture.texture)
+                if (const auto* t = textures_.get(e.texture.texture); t && t->external) {
+                    g.external_texture = true;
+                    break;
+                }
         live_groups_++;
         const auto handle = bind_groups_.alloc(std::move(g));
         if (desc.per_frame) {
@@ -427,8 +433,12 @@ namespace conduit::webgpu {
 
     void webgpu_device::destroy(texture_handle h) {
         texture t;
-        if (!textures_.free(h, &t) || t.external)
+        if (!textures_.free(h, &t))
             return;
+        if (t.external) {
+            ++surface_epoch_;
+            return;
+        }
         texture_bytes_ -= static_cast<int64_t>(texture_bytes(t.desc));
         live_textures_--;
     }
@@ -869,9 +879,17 @@ namespace conduit::webgpu {
         if (!g)
             return nullptr;
         const WGPUBindGroupLayout layout = set.layout.get();
-        if (g->first_layout.load(std::memory_order_acquire) == layout)
+        if (!g->external_texture && g->first_layout.load(std::memory_order_acquire) == layout)
             return g->first.get();
         std::lock_guard lock(group_locks_[handle.index() % group_locks_.size()]);
+        if (g->external_texture && g->surface_epoch != surface_epoch_) {
+            // Canvas textures expire when the browser presents. A stable RHI
+            // swapchain handle is not a stable native texture or bind group.
+            g->first_layout.store(nullptr, std::memory_order_relaxed);
+            g->first.reset();
+            g->others.clear();
+            g->surface_epoch = surface_epoch_;
+        }
         if (g->first_layout.load(std::memory_order_relaxed) == layout)
             return g->first.get();
         if (const auto it = g->others.find(layout); it != g->others.end())
@@ -911,12 +929,13 @@ namespace conduit::webgpu {
             case binding_type::sampled_texture:
             case binding_type::storage_texture_rw: {
                 texture* t = textures_.get(src->texture.texture);
-                if (!t) {
+                if (!t || !t->native) {
                     report_error("bind group texture at binding " + std::to_string(le.binding) + " is gone");
                     return nullptr;
                 }
                 n.textureView =
                     view_of(*t, src->texture.range, le.view_dim, src->texture.format, src->texture.stencil, false);
+                if (!n.textureView) return nullptr;
                 break;
             }
             case binding_type::sampler: {
@@ -932,8 +951,9 @@ namespace conduit::webgpu {
             }
         }
         // per-frame groups usually repeat the contents of last frame's: those become a lookup
-        const uint64_t key = g->per_frame ? group_key(layout, entries) : 0;
-        WGPUBindGroup made = g->per_frame ? find_cached_group(key, layout, entries) : nullptr;
+        const bool cacheable = g->per_frame && !g->external_texture;
+        const uint64_t key = cacheable ? group_key(layout, entries) : 0;
+        WGPUBindGroup made = cacheable ? find_cached_group(key, layout, entries) : nullptr;
         if (!made) {
             WGPUBindGroupDescriptor bd{};
             bd.layout = layout;
@@ -942,7 +962,7 @@ namespace conduit::webgpu {
             made = wgpuDeviceCreateBindGroup(device_.get(), &bd);
             if (!made)
                 return nullptr;
-            if (g->per_frame)
+            if (cacheable)
                 cache_group(key, layout, entries, made);
         }
         if (!g->first) {
@@ -1018,6 +1038,7 @@ namespace conduit::webgpu {
             t->views.clear();
         }
         t->native = owned<WGPUTexture>(texture);
+        ++surface_epoch_;
     }
 
     void webgpu_device::resize_surface_texture(texture_handle handle, uint32_t width, uint32_t height) {

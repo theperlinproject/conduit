@@ -1,5 +1,6 @@
 #include <conduit/submission.hpp>
 #include "webgpu/webgpu_internal.hpp"
+#include "webgpu/webgpu_rect_policy.hpp"
 
 #include <cstdio>
 #include <bit>
@@ -474,10 +475,7 @@ namespace conduit::webgpu {
         vertex_dirty_ = 0;
         if (viewport_dirty_ && viewport_set_) {
             viewport v = viewport_;
-            if (pass_width_) {
-                v.width = (std::min)(v.width, static_cast<float>(pass_width_) - v.x);
-                v.height = (std::min)(v.height, static_cast<float>(pass_height_) - v.y);
-            }
+            if (!clip_viewport(v, pass_width_, pass_height_)) return false;
             const viewport& o = sent_viewport_;
             if (!viewport_sent_ || v.x != o.x || v.y != o.y || v.width != o.width || v.height != o.height ||
                 v.min_depth != o.min_depth || v.max_depth != o.max_depth) {
@@ -489,14 +487,7 @@ namespace conduit::webgpu {
         }
         if (scissor_dirty_ && scissor_set_) {
             rect r = scissor_;
-            r.x = (std::max)(r.x, 0);
-            r.y = (std::max)(r.y, 0);
-            if (pass_width_) {
-                r.width = static_cast<uint32_t>(
-                    std::max<int64_t>(0, std::min<int64_t>(r.width, static_cast<int64_t>(pass_width_) - r.x)));
-                r.height = static_cast<uint32_t>(
-                    std::max<int64_t>(0, std::min<int64_t>(r.height, static_cast<int64_t>(pass_height_) - r.y)));
-            }
+            if (!clip_scissor(r, pass_width_, pass_height_)) return false;
             const rect& o = sent_scissor_;
             if (!scissor_sent_ || r.x != o.x || r.y != o.y || r.width != o.width || r.height != o.height) {
                 wgpuRenderPassEncoderSetScissorRect(render_.get(), static_cast<uint32_t>(r.x),
