@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace conduit::webgpu {
@@ -515,6 +516,8 @@ namespace conduit::webgpu {
         std::mutex layout_mutex_;
         std::unordered_map<std::string, std::shared_ptr<native_set>> layout_cache_;
         std::array<std::mutex, 16> group_locks_;
+        std::mutex frame_groups_mutex_;
+        std::unordered_set<uint32_t> frame_groups_;
         std::mutex group_cache_mutex_;
         std::unordered_map<uint64_t, cached_group> group_cache_;
         uint64_t group_cache_frame_ = 0;

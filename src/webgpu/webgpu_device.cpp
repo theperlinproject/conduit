@@ -386,12 +386,19 @@ namespace conduit::webgpu {
         g.entries.assign(desc.entries.begin(), desc.entries.end());
         g.per_frame = desc.per_frame;
         live_groups_++;
-        return bind_groups_.alloc(std::move(g));
+        const auto handle = bind_groups_.alloc(std::move(g));
+        if (desc.per_frame) {
+            std::lock_guard lock(frame_groups_mutex_);
+            frame_groups_.insert(handle.value);
+        }
+        return handle;
     }
 
     pipeline_layout_handle webgpu_device::create_pipeline_layout(const pipeline_layout_desc& desc) {
-        if (desc.push_constant_bytes)
+        if (desc.push_constant_bytes) {
             report_error("CreatePipelineLayout: webgpu has no push constants");
+            return {};
+        }
         pipeline_layout l;
         l.desc = desc;
         l.desc.name = nullptr;
@@ -430,6 +437,8 @@ namespace conduit::webgpu {
         bind_layouts_.free(h);
     }
     void webgpu_device::destroy(bind_group_handle h) {
+        std::lock_guard lock(frame_groups_mutex_);
+        frame_groups_.erase(h.value);
         if (bind_groups_.free(h))
             live_groups_--;
     }
@@ -557,6 +566,15 @@ namespace conduit::webgpu {
 
     void webgpu_device::begin_frame() {
         frame_++;
+        {
+            // All previous-frame command lists have been encoded/submitted.
+            // WebGPU command buffers retain their resources; only release RHI handles.
+            std::lock_guard lock(frame_groups_mutex_);
+            for (uint32_t group : frame_groups_)
+                if (bind_groups_.free(bind_group_handle{group}))
+                    live_groups_--;
+            frame_groups_.clear();
+        }
         {
             // a per-frame group's contents not seen for two frames are not coming back
             std::lock_guard lock(group_cache_mutex_);

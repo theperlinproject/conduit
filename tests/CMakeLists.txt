@@ -36,6 +36,12 @@ add_test(NAME render_profile_test COMMAND render_profile_test)
 conduit_test(vendor_test)
 add_test(NAME vendor_test COMMAND vendor_test)
 
+if(CONDUIT_WEBGPU AND NOT EMSCRIPTEN)
+    conduit_test(webgpu_contract_test)
+    add_test(NAME webgpu_contract_test COMMAND webgpu_contract_test)
+    set_tests_properties(webgpu_contract_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+endif()
+
 find_program(CONDUIT_SLANGC slangc HINTS "${CONDUIT_DEPS_DIR}/slang/bin" DOC "slangc used to compile the test shaders")
 if(NOT CONDUIT_SLANGC)
     message(STATUS "conduit: slangc not found, shader tests are not registered")
