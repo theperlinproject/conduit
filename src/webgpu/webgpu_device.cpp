@@ -172,6 +172,7 @@ namespace conduit::webgpu {
         l.max_push_constant_bytes = 0;
         l.max_sampled_textures_per_stage = lim.maxSampledTexturesPerShaderStage;
         l.max_color_targets = std::min<uint32_t>(max_color_targets, lim.maxColorAttachments);
+        l.max_color_attachment_bytes_per_sample = lim.maxColorAttachmentBytesPerSample;
         l.max_msaa_samples = 4;
         l.uniform_buffer_alignment = lim.minUniformBufferOffsetAlignment;
         l.storage_buffer_alignment = lim.minStorageBufferOffsetAlignment;
@@ -763,6 +764,10 @@ namespace conduit::webgpu {
                     for (const shader_resource& r : sh->iface.resources) {
                         if (r.set != set || r.binding != e.binding || !kind_matches(e.type, r.kind))
                             continue;
+                        if (e.type == binding_type::sampled_texture) {
+                            if (used && entry.rhi.view_dim != r.dim) return nullptr;
+                            entry.rhi.view_dim = r.dim;
+                        }
                         used = true;
                         vis |= stage_bits(sh->desc.stage);
                         entry.depth |= r.depth;

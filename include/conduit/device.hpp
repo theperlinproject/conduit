@@ -110,6 +110,7 @@ namespace conduit {
         uint32_t max_push_constant_bytes = 128;
         uint32_t max_sampled_textures_per_stage = 16;
         uint32_t max_color_targets = 8;
+        uint32_t max_color_attachment_bytes_per_sample = UINT32_MAX;
         uint32_t max_msaa_samples = 1;
         uint32_t min_subgroup_size = 0;
         uint32_t max_subgroup_size = 0;
