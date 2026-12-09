@@ -1,5 +1,8 @@
 #include <conduit/device.hpp>
 #include <conduit/submission.hpp>
+#include <conduit/queue_graph.hpp>
+#include <conduit/texture_table.hpp>
+#include <array>
 #include "common/util.hpp"
 
 #include <cstdio>
@@ -58,8 +61,8 @@ static shader_handle make_shader(device& dev, const char* file, shader_stage sta
     path += g_api == api::d3d12 ? "dxil" : "spv";
     auto code = load_file(path);
     if (code.empty()) {
-        std::fprintf(stderr, "missing shader %s: skipped\n", path.c_str());
-        std::exit(77);
+        std::fprintf(stderr, "missing shader %s\n", path.c_str());
+        std::exit(1);
     }
     shader_desc sd;
     sd.format = g_api == api::d3d12 ? shader_format::dxil : shader_format::spirv;
@@ -388,6 +391,178 @@ static void test_raster(device& dev) {
     CHECK(dev.stats().live_textures == 0);
 }
 
+static void test_fused_pixels(device& dev) {
+    scene s = build_scene(dev);
+    struct draw_data {
+        scene* s;
+        uint32_t first;
+        std::array<float, 4> tint;
+    };
+    std::array<draw_data, 2> data{{{&s, 0, {1, 0, 0, 1}}, {&s, 4, {0, 1, 0, 1}}}};
+    const auto record = [](command_list& cl, void* arg) {
+        const auto& d = *static_cast<draw_data*>(arg);
+        const uint32_t offset = 0;
+        cl.set_pipeline(d.s->pipe_front);
+        cl.set_bind_group(0, d.s->group, std::span(&offset, 1));
+        cl.push_constants(d.tint.data(), sizeof(d.tint));
+        cl.set_vertex_buffer(0, d.s->vertices);
+        cl.set_vertex_buffer(1, d.s->instances);
+        cl.set_index_buffer(d.s->indices, index_type::u16);
+        cl.draw_indexed(3, 4, 0, 0, d.first);
+    };
+    std::vector<uint8_t> reference, fused;
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        std::array<render_pass_job, 2> jobs{};
+        for (unsigned i = 0; i < jobs.size(); ++i) {
+            auto& j = jobs[i];
+            j.desc.color_count = 1;
+            j.desc.colors[0].texture = s.target;
+            j.desc.colors[0].load = i == 0 ? load_op::clear : load_op::load;
+            j.context = &data[i];
+            j.record = record;
+            j.fuse_with_previous = mode != 0;
+        }
+        auto* list = dev.acquire_command_list(queue_type::graphics);
+        list->barrier(texture_barrier{s.target, mode == 0 ? state::undefined : state::color_target, state::color_target});
+        CHECK(record_render_passes(*list, jobs) == (mode == 0 ? 2u : 1u));
+        dev.submit(queue_type::graphics, list);
+        read_target(dev, s, mode == 0 ? reference : fused);
+    }
+    CHECK(reference == fused);
+    if (fused.size() == 64 * 256) {
+        for (int i = 0; i < 8; ++i) {
+            const auto* pixel = instance_pixel(fused, i);
+            CHECK(pixel[0] == (i < 4 ? 255 : 0) && pixel[1] == (i < 4 ? 0 : 255) && pixel[3] == 255);
+        }
+    }
+    expect_no_errors(dev, "fused/unfused pixel equivalence");
+    for (auto h : {s.vertices, s.instances, s.indices, s.ubo}) dev.destroy(h);
+    dev.destroy(s.group);
+    dev.destroy(s.tex); dev.destroy(s.target);
+    dev.destroy(s.sampler);
+    dev.destroy(s.pipe_front); dev.destroy(s.pipe_back);
+    dev.destroy(s.pipe_layout); dev.destroy(s.layout); dev.destroy(s.vs); dev.destroy(s.fs);
+    dev.wait_idle();
+}
+
+static void test_descriptor_table(device& dev, bool async) {
+    if (!sampled_texture_table::supported(dev.caps(), 4) || !dev.caps().features.compute_dispatch ||
+        (async && (!dev.caps().features.async_compute || !dev.caps().features.gpu_queue_waits))) {
+        const bool required = std::getenv(async ? "CONDUIT_REQUIRE_ASYNC_TESTS" : "CONDUIT_REQUIRE_BINDLESS_TESTS") != nullptr;
+        std::printf("  shader-indexed descriptor table (%s) unavailable: %s\n", async ? "async" : "graphics",
+                    required ? "required feature missing" : "skipped");
+        CHECK(!required);
+        return;
+    }
+    const auto shader = make_shader(dev, "descriptor_table.cs.spv", shader_stage::compute);
+    texture_desc td{};
+    td.format = format::rgba8_unorm;
+    td.usage = texture_usage::sampled | texture_usage::copy_dst;
+    td.cross_queue = async;
+    std::array<texture_handle, 4> textures{};
+    for (auto& h : textures) h = dev.create_texture(td);
+    const uint64_t pitch = (std::max)(uint64_t{4}, uint64_t{dev.caps().limits.copy_row_pitch_alignment});
+    const uint64_t stride = (std::max)(pitch, uint64_t{dev.caps().limits.copy_offset_alignment});
+    const auto up = make_buffer(dev, stride * 4, buffer_usage::copy_src, memory_class::upload, "material upload");
+    auto* data = dev.map(up);
+    CHECK(data != nullptr);
+    if (!data) return;
+    std::memset(data, 0, stride * 4);
+    for (uint32_t i = 0; i < textures.size(); ++i) data[i * stride] = uint8_t(20 + i * 50);
+    dev.flush(up, 0, stride * 4);
+    sampled_texture_table table;
+    CHECK(table.init(4, textures[0]));
+    const auto a = table.insert(textures[1]);
+    const auto b = table.insert(textures[2]);
+    CHECK(a.index == 1 && b.index == 2);
+    const bind_layout_entry entries[] = {table.layout_entry(0, shader_stage::compute),
+                                         {8, binding_type::storage_buffer_rw, shader_stage::compute}};
+    const auto layout = dev.create_bind_layout({entries});
+    pipeline_layout_desc pd{}; pd.sets[0] = layout;
+    const auto pipe_layout = dev.create_pipeline_layout(pd);
+    const auto pipeline = dev.create_compute_pipeline({shader, pipe_layout});
+    CHECK(bool(pipeline));
+    buffer_desc bd{};
+    bd.size = 256;
+    bd.stride = 4;
+    bd.usage = buffer_usage::storage | buffer_usage::copy_src;
+    bd.cross_queue = async;
+    std::array<buffer_handle, 2> output{dev.create_buffer(bd), dev.create_buffer(bd)};
+    const auto readback = make_buffer(dev, 512, buffer_usage::copy_dst, memory_class::readback, "material readback");
+    std::array<bind_group_handle, 2> groups{};
+    std::vector<bind_group_entry> bindings;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (i) {
+            CHECK(table.replace(a, textures[3]) && table.erase(b));
+            const auto replacement = table.insert(textures[1]);
+            CHECK(replacement.index == b.index && !table.contains(b));
+        }
+        bindings.clear();
+        CHECK(table.append_entries(dev, 0, bindings));
+        bindings.push_back({8, 0, {output[i], 0, 256}, {}, {}});
+        groups[i] = dev.create_bind_group({layout, bindings});
+        CHECK(bool(groups[i]));
+    }
+    // Both snapshots are created before submitting. Replacing a material must
+    // not modify the older descriptor table while its command list is pending.
+    auto* upload = dev.acquire_command_list(queue_type::graphics);
+    for (uint32_t i = 0; i < textures.size(); ++i) {
+        upload->barrier(texture_barrier{textures[i], state::undefined, state::copy_dst});
+        buffer_texture_copy copy{};
+        copy.buffer_offset = i * stride;
+        copy.buffer_row_pitch = static_cast<uint32_t>(pitch);
+        copy.width = copy.height = 1;
+        upload->copy_buffer_to_texture(textures[i], up, std::span(&copy, 1));
+        upload->barrier(texture_barrier{textures[i], state::copy_dst, state::shader_read_other});
+    }
+    const auto lane = async ? queue_type::compute : queue_type::graphics;
+    auto* compute = dev.acquire_command_list(lane);
+    compute->set_pipeline(pipeline);
+    for (unsigned i = 0; i < 2; ++i) {
+        compute->barrier(buffer_barrier{output[i], state::undefined, state::shader_write});
+        compute->set_bind_group(0, groups[i], {});
+        compute->dispatch(1, 1, 1);
+        compute->barrier(buffer_barrier{output[i], state::shader_write, state::copy_src});
+    }
+    auto* download = dev.acquire_command_list(queue_type::graphics);
+    for (unsigned i = 0; i < 2; ++i) download->copy_buffer(readback, i * 256, output[i], 0, 256);
+    std::array<fence_op, queue_count> timelines{};
+    for (auto& t : timelines) t.fence = dev.create_fence();
+    std::array<queue_resource_use, 4> writes{};
+    std::array<queue_resource_use, 6> uses{};
+    for (unsigned i = 0; i < textures.size(); ++i) {
+        writes[i] = {queue_resource(textures[i]), queue_access::write};
+        uses[i] = {queue_resource(textures[i]), queue_access::read};
+    }
+    uses[4] = {queue_resource(output[0]), queue_access::write};
+    uses[5] = {queue_resource(output[1]), queue_access::write};
+    const queue_resource_use reads[] = {{queue_resource(output[0]), queue_access::read},
+                                       {queue_resource(output[1]), queue_access::read}};
+    const queue_graph_node graph_nodes[] = {{queue_type::graphics, {&upload, 1}, writes, {}, false},
+                                            {lane, {&compute, 1}, uses, {}, false},
+                                            {queue_type::graphics, {&download, 1}, reads, {}, false}};
+    queue_graph graph;
+    CHECK(graph.submit(dev, graph_nodes, timelines));
+    dev.wait_idle();
+    dev.invalidate(readback, 0, 512);
+    const auto* result = dev.map(readback);
+    CHECK(result != nullptr);
+    const uint32_t expected[2][4] = {{20, 70, 120, 20}, {20, 170, 70, 20}};
+    if (result) for (unsigned i = 0; i < 128; ++i) {
+        uint32_t value = 0;
+        std::memcpy(&value, result + i * 4, 4);
+        CHECK(value == expected[i / 64][i % 4]);
+    }
+    expect_no_errors(dev, "shader-indexed descriptor snapshots and queue graph");
+    for (auto t : timelines) dev.destroy(t.fence);
+    for (auto h : groups) dev.destroy(h);
+    for (auto h : output) dev.destroy(h);
+    for (auto h : textures) dev.destroy(h);
+    dev.destroy(up); dev.destroy(readback); dev.destroy(pipeline); dev.destroy(pipe_layout);
+    dev.destroy(layout); dev.destroy(shader); dev.wait_idle();
+    std::printf("  descriptor table (%s): 128 readback values checked\n", async ? "async" : "graphics");
+}
+
 static void test_compute_indirect(device& dev, bool async = false) {
     frame_compute_chain chain;
     if (async && (!dev.caps().features.draw_indirect_count || !dev.caps().features.multi_draw_indirect ||
@@ -636,19 +811,27 @@ int main(int argc, char** argv) {
     if (argc > 2)
         g_api = api_from_id(argv[2]);
 
+    const bool require_hardware = std::getenv("CONDUIT_REQUIRE_NATIVE_GPU") != nullptr;
     instance_options io;
     io.validation = true;
     auto instance = create_instance(g_api, io);
     if (!instance || instance->adapters().empty()) {
         std::printf("no %s driver on this machine: skipped\n", api_name(g_api));
-        return 77;
+        return require_hardware ? 1 : 77;
     }
     uint32_t pick = 0;
+    bool found = false;
     for (const auto& a : instance->adapters()) {
         std::printf("adapter %u: %s (%s) usable=%d %s\n", a.index, a.name.c_str(), vendor_name(a.vendor_id), a.usable,
                     a.unusable_reason.c_str());
-        if (a.usable)
+        if (a.usable && (!require_hardware || a.type == adapter_type::discrete || a.type == adapter_type::integrated)) {
             pick = a.index;
+            found = true;
+        }
+    }
+    if (!found) {
+        std::fprintf(stderr, "no suitable adapter\n");
+        return require_hardware ? 1 : 77;
     }
     device_options dopts;
     dopts.adapter_index = pick;
@@ -663,6 +846,9 @@ int main(int argc, char** argv) {
     test_buffer_round_trip(*dev);
     test_fill_and_fences(*dev);
     test_raster(*dev);
+    test_fused_pixels(*dev);
+    test_descriptor_table(*dev, false);
+    test_descriptor_table(*dev, true);
     test_compute_indirect(*dev);
     test_compute_indirect(*dev, true);
     test_native_texture(*dev);

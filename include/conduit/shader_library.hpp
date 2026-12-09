@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <unordered_map>
 
 namespace conduit {
     enum class shader_target : uint8_t { spirv, dxil, hlsl, msl, wgsl, count };
@@ -58,6 +59,12 @@ namespace conduit {
             uint32_t offset = 0;
             uint32_t bytes = 0;
         };
+        struct name_hash {
+            using is_transparent = void;
+            size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+        };
+        using name_index = std::unordered_map<std::string, size_t, name_hash, std::equal_to<>>;
+        name_index slot_index_, program_index_;
         std::span<const uint8_t> data_;
         std::vector<program_info> programs_;
         std::vector<texture_slot> slots_;

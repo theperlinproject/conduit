@@ -245,7 +245,7 @@ namespace conduit::vk {
                              uint64_t dst_offset) override;
         void begin_debug_label(const char* name, uint32_t rgba) override;
         void end_debug_label() override;
-        void* native_handle() override { return cmd_; }
+        void* native_handle() override { flush_vertex_bindings(); return cmd_; }
         void invalidate_bound_state() override;
 
         int open_labels() const { return open_labels_; }
@@ -288,6 +288,8 @@ namespace conduit::vk {
         pipeline_handle pipeline_handle_;
         bool have_index_ = false;
         uint32_t vertex_mask_ = 0;
+        uint32_t vertex_dirty_ = 0;
+        void flush_vertex_bindings();
         uint32_t target_width_ = 0, target_height_ = 0;
         bool invalid_ = false;
         VkViewport viewport_{};
@@ -342,6 +344,7 @@ namespace conduit::vk {
         pipeline_layout_handle create_pipeline_layout(const pipeline_layout_desc& desc) override;
         pipeline_handle create_graphics_pipeline(const graphics_pipeline_desc& desc) override;
         pipeline_handle create_compute_pipeline(const compute_pipeline_desc& desc) override;
+        pipeline_status get_pipeline_status(pipeline_handle h) const override;
         query_set_handle create_query_set(const query_set_desc& desc) override;
 
         void destroy(buffer_handle h) override;

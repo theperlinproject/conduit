@@ -54,7 +54,7 @@ namespace conduit::vk {
         color_count_ = 0;
         depth_format_ = format::unknown;
         have_index_ = false;
-        vertex_mask_ = 0;
+        vertex_mask_ = vertex_dirty_ = 0;
         invalid_ = false;
         have_viewport_ = have_scissor_ = false;
         vbuffers_.fill(VK_NULL_HANDLE);
@@ -79,6 +79,7 @@ namespace conduit::vk {
                 device_.fn_.vkCmdEndRenderPass(cmd_);
             in_rendering_ = false;
         }
+        vertex_dirty_ = 0; // Undrawn staged bindings have no consumers.
         device_.fn_.vkEndCommandBuffer(cmd_);
     }
 
@@ -643,7 +644,7 @@ namespace conduit::vk {
         vbuffers_[slot] = b->buffer;
         voffsets_[slot] = offset;
         vertex_mask_ |= 1u << slot;
-        device_.fn_.vkCmdBindVertexBuffers(cmd_, slot, 1, &b->buffer, &voffsets_[slot]);
+        vertex_dirty_ |= 1u << slot;
     }
 
     void cmd_list::set_index_buffer(buffer_handle buffer, index_type type, uint64_t offset) {
@@ -674,11 +675,19 @@ namespace conduit::vk {
 
     void cmd_list::invalidate_bound_state() {
         invalid_ = true;
+        vertex_dirty_ |= vertex_mask_;
         for (uint32_t i = 0; i < max_bind_groups; i++)
             if (groups_[i])
                 dirty_sets_ |= 1u << i;
         sent_push_.reset();
         push_dirty_ = push_used_ != 0;
+    }
+
+    void cmd_list::flush_vertex_bindings() {
+        detail::for_each_dirty_run(vertex_dirty_, [&](uint32_t first, uint32_t count) {
+            device_.fn_.vkCmdBindVertexBuffers(cmd_, first, count, &vbuffers_[first], &voffsets_[first]);
+        });
+        vertex_dirty_ = 0;
     }
 
     void cmd_list::flush_bindings() {
@@ -692,15 +701,15 @@ namespace conduit::vk {
                 if (have_scissor_)
                     device_.fn_.vkCmdSetScissor(cmd_, 0, 1, &scissor_);
                 device_.fn_.vkCmdSetStencilReference(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_ref_);
-                for (uint32_t i = 0; i < max_vertex_streams; i++)
-                    if (vbuffers_[i])
-                        device_.fn_.vkCmdBindVertexBuffers(cmd_, i, 1, &vbuffers_[i], &voffsets_[i]);
+                vertex_dirty_ |= vertex_mask_;
                 if (ibuffer_)
                     device_.fn_.vkCmdBindIndexBuffer(cmd_, ibuffer_, ioffset_, itype_);
             }
         }
         if (!have_pipeline_)
             return;
+        if (!pipeline_.compute && vertex_dirty_)
+            flush_vertex_bindings();
         // the usual draw changes one set, mostly just its dynamic offset: bind it without gathering runs
         const uint32_t dirty = dirty_sets_ & layout_sets_;
         if (dirty && !(dirty & (dirty - 1))) {

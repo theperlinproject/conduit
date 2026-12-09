@@ -218,6 +218,28 @@ static void test_parallel(device& dev) {
         other_thread = other_thread || c.recorder_thread != std::this_thread::get_id();
     CHECK(other_thread);
 #endif
+    // Exercise dormant workers across changing epochs, including empty and serial batches.
+    constexpr size_t sizes[] = {0, 1, 2, 128, 3, 0, 16, 2, 1, 128};
+    for (unsigned round = 0; round < 100; ++round) {
+        const size_t count = sizes[round % std::size(sizes)];
+        const bool independent = (round % 3) != 0;
+        const auto before = seen.load();
+        for (size_t i = 0; i < count; ++i)
+            ctx[i].value = uint32_t(128 * round + i);
+        dev.begin_frame();
+        const auto lists = recorder.record(dev, queue_type::graphics, std::span(jobs).first(count), independent);
+        CHECK(lists.size() == count);
+        for (auto* list : lists) CHECK(list != nullptr);
+        if (!lists.empty()) dev.submit(queue_type::graphics, submit_desc{lists, {}, {}});
+        dev.end_frame();
+        CHECK(seen.load() == before + count);
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t value = UINT32_MAX;
+            std::memcpy(&value, dev.map(ctx[i].buffer), 4);
+            CHECK(value == ctx[i].value);
+            if (!independent || count == 1) CHECK(ctx[i].recorder_thread == std::this_thread::get_id());
+        }
+    }
     CHECK(null_device_take_errors(dev).empty());
     for (const auto& c : ctx) dev.destroy(c.buffer);
     dev.wait_idle();

@@ -41,6 +41,17 @@ static void dependencies() {
                         CHECK(ancestors[i] & (uint64_t{1} << j));
         }
     }
+    // Copy -> compute -> graphics already orders the copy against graphics.
+    const queue_resource_use a[] = {{1, queue_access::write}};
+    const queue_resource_use ab[] = {{1, queue_access::read}, {2, queue_access::write}};
+    const queue_resource_use read[] = {{1, queue_access::read}, {2, queue_access::read}};
+    const queue_graph_node chain[] = {{queue_type::copy, {}, a}, {queue_type::compute, {}, ab},
+                                      {queue_type::graphics, {}, read}, {queue_type::graphics, {}, read}};
+    CHECK(graph.compile(chain));
+    CHECK(graph.steps()[1].waits[static_cast<size_t>(queue_type::copy)] == 0);
+    CHECK(graph.steps()[2].waits[static_cast<size_t>(queue_type::compute)] == 1);
+    CHECK(graph.steps()[2].waits[static_cast<size_t>(queue_type::copy)] == no_queue_node);
+    for (auto w : graph.steps()[3].waits) CHECK(w == no_queue_node);
     size_t future = 1;
     std::array<queue_graph_node, 2> invalid{};
     invalid[0].after = std::span(&future, 1);

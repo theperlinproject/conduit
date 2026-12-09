@@ -372,6 +372,9 @@ namespace conduit {
                 stats_.live_pipelines++;
                 return pipelines_.alloc(p);
             }
+            pipeline_status get_pipeline_status(pipeline_handle h) const override {
+                return pipelines_.get(h) ? pipeline_status::ready : pipeline_status::invalid;
+            }
             query_set_handle create_query_set(const query_set_desc& desc) override {
                 return queries_.alloc(null_query{desc.count});
             }

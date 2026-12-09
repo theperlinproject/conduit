@@ -54,6 +54,14 @@ jobs:
             *.tar.gz) tar -xzf "deps/$archive" -C deps/slang ;;
             *) unzip -q "deps/$archive" -d deps/slang ;;
           esac
+      - name: Fetch DXC for native DX12 regression shaders
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p deps/dxc
+          curl -fsSL -o deps/dxc.zip https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2502/dxc_2025_02_20.zip
+          unzip -q deps/dxc.zip -d deps/dxc
+          test -f deps/dxc/bin/x64/dxcompiler.dll
       - name: Configure
         run: cmake --preset ${{ matrix.preset }} -DCONDUIT_DEPS_DIR=${{ github.workspace }}/deps -DCONDUIT_WARNINGS_AS_ERRORS=ON
       - name: Build

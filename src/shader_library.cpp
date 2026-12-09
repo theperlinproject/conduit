@@ -54,6 +54,8 @@ namespace conduit {
             programs_.clear();
             slots_.clear();
             blobs_.clear();
+            slot_index_.clear();
+            program_index_.clear();
             data_ = {};
             return false;
         };
@@ -117,22 +119,26 @@ namespace conduit {
         }
         if (!r.ok)
             return fail("truncated shader pack index");
+        slot_index_.clear();
+        program_index_.clear();
+        slot_index_.reserve(slots_.size());
+        program_index_.reserve(programs_.size());
+        for (size_t i = 0; i < slots_.size(); ++i)
+            slot_index_.try_emplace(slots_[i].name, i);
+        for (size_t i = 0; i < programs_.size(); ++i)
+            program_index_.try_emplace(programs_[i].name, i);
         data_ = area;
         return true;
     }
 
     const texture_slot* shader_library::find_texture(std::string_view name) const {
-        for (const texture_slot& s : slots_)
-            if (s.name == name)
-                return &s;
-        return nullptr;
+        const auto it = slot_index_.find(name);
+        return it == slot_index_.end() ? nullptr : &slots_[it->second];
     }
 
     const program_info* shader_library::find(std::string_view name) const {
-        for (const program_info& p : programs_)
-            if (p.name == name)
-                return &p;
-        return nullptr;
+        const auto it = program_index_.find(name);
+        return it == program_index_.end() ? nullptr : &programs_[it->second];
     }
 
     std::span<const uint8_t> shader_library::code(const program_info& program, shader_stage stage,

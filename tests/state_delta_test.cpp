@@ -118,6 +118,30 @@ int main() {
     CHECK(newVisits < oldVisits);
     std::printf("100000 GLES binding replay comparisons: %llu -> %llu simulated binding visits\n",
                 static_cast<unsigned long long>(oldVisits), static_cast<unsigned long long>(newVisits));
+    // The graphics/compute root spaces survive switching bind points and
+    // render pass boundaries, but native invalidation clears both.
+    conduit::detail::native_binding_cache<uint32_t, uint32_t> bindings;
+    uint32_t actualPso = 0;
+    std::array<uint32_t, 2> actualRoots{};
+    unsigned oldRootBinds = 0, newRootBinds = 0;
+    uint32_t oldRoot = 0;
+    bool oldCompute = false;
+    for (unsigned i = 0; i < 100000; ++i) {
+        if (i % 97 == 0) {
+            bindings.reset(); actualPso = 0; actualRoots = {}; oldRoot = 0;
+        }
+        const bool compute = (i % 11) < 3;
+        const uint32_t root = 1 + uint32_t((i / 113) % 3) + unsigned(compute) * 4;
+        const uint32_t pso = root * 10 + 1 + uint32_t(i / 9 % 5);
+        const bool bindPso = bindings.update_pipeline(pso);
+        CHECK(bindPso == (actualPso != pso));
+        if (bindPso) actualPso = pso;
+        if (bindings.update_root(compute, root)) { actualRoots[compute] = root; ++newRootBinds; }
+        if (oldRoot != root || oldCompute != compute) { ++oldRootBinds; oldRoot = root; oldCompute = compute; }
+        CHECK(actualPso == pso && actualRoots[compute] == root);
+    }
+    CHECK(newRootBinds < oldRootBinds);
+    std::printf("100000 graphics/compute state comparisons: %u -> %u simulated root bindings\n", oldRootBinds, newRootBinds);
     conduit::detail::root_constant_cache<32> cache;
     std::array<uint32_t, 32> wanted{}, native{};
     unsigned long long fullWords = 0, sentWords = 0;

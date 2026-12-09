@@ -315,12 +315,13 @@ namespace conduit {
         std::vector<std::thread> pool;
         std::vector<command_list*> lists;
         std::mutex mutex;
-        std::condition_variable wake, done;
+        std::array<std::condition_variable, 16> wake;
+        std::condition_variable done;
         std::atomic<size_t> next{0};
         std::span<const recording_job> jobs;
         device* dev = nullptr;
         queue_type queue = queue_type::graphics;
-        size_t epoch = 0, remaining = 0;
+        size_t epoch = 0, remaining = 0, active = 0;
         bool stop = false;
 
         explicit impl(uint32_t count) {
@@ -334,7 +335,7 @@ namespace conduit {
             count = std::min(count, 16u);
             try {
                 for (uint32_t i = 0; i < count; ++i)
-                    pool.emplace_back([this] { worker(); });
+                    pool.emplace_back([this, i] { worker(i); });
             } catch (...) {
                 shutdown();
                 throw;
@@ -346,31 +347,33 @@ namespace conduit {
         ~impl() { shutdown(); }
         void shutdown() {
             { std::lock_guard lock(mutex); stop = true; }
-            wake.notify_all();
+            for (size_t i = 0; i < pool.size(); ++i) wake[i].notify_one();
             for (auto& thread : pool)
                 thread.join();
+        }
+        void record_one(size_t i) {
+            command_list* list = nullptr;
+            try {
+                list = dev->acquire_command_list(queue);
+            } catch (...) {
+                // Leave a null entry: the owner decides how to recover without submitting partial work.
+            }
+            lists[i] = list;
+            if (list && jobs[i].record)
+                jobs[i].record(*list, jobs[i].context);
         }
         void run() {
             for (;;) {
                 const size_t i = next.fetch_add(1, std::memory_order_relaxed);
-                if (i >= jobs.size())
-                    return;
-                command_list* list = nullptr;
-                try {
-                    list = dev->acquire_command_list(queue);
-                } catch (...) {
-                    // Leave a null entry: the owner decides how to recover without submitting partial work.
-                }
-                lists[i] = list;
-                if (list && jobs[i].record)
-                    jobs[i].record(*list, jobs[i].context);
+                if (i >= jobs.size()) return;
+                record_one(i);
             }
         }
-        void worker() {
+        void worker(size_t index) {
             size_t seen = 0;
             for (;;) {
                 std::unique_lock lock(mutex);
-                wake.wait(lock, [&] { return stop || seen != epoch; });
+                wake[index].wait(lock, [&] { return stop || (index < active && seen != epoch); });
                 if (stop)
                     return;
                 seen = epoch;
@@ -393,16 +396,23 @@ namespace conduit {
         p.dev = &dev;
         p.queue = queue;
         p.jobs = jobs;
-        p.next.store(0, std::memory_order_relaxed);
         const auto backend = dev.get_api();
         const bool parallel = independent && jobs.size() >= 2 && !p.pool.empty() &&
                               (backend == api::vulkan || backend == api::d3d12 || backend == api::none || (backend == api::gles && queue == queue_type::graphics));
-        if (parallel) {
-            { std::lock_guard lock(p.mutex); p.remaining = p.pool.size(); ++p.epoch; }
-            p.wake.notify_all();
+        if (!parallel) {
+            for (size_t i = 0; i < jobs.size(); ++i) p.record_one(i);
+            return p.lists;
+        }
+        p.next.store(0, std::memory_order_relaxed);
+        {
+            // The caller records work too. Wake at most one worker per
+            // remaining job instead of making the entire pool contend for it.
+            const size_t active = std::min(p.pool.size(), jobs.size() - 1);
+            { std::lock_guard lock(p.mutex); p.active = p.remaining = active; ++p.epoch; }
+            for (size_t i = 0; i < active; ++i) p.wake[i].notify_one();
         }
         p.run();
-        if (parallel) {
+        {
             std::unique_lock lock(p.mutex);
             p.done.wait(lock, [&] { return p.remaining == 0; });
         }

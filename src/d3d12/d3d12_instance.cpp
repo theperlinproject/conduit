@@ -320,6 +320,11 @@ namespace conduit::d3d12 {
             return false;
         }
 
+        // Optional CPU-only source heap. Exhaustion or allocation failure
+        // falls back to direct SRV creation in the shader-visible heap.
+        srv_pool_.init(device_.get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8192);
+        buffer_view_pool_.init(device_.get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4096);
+
         if (const auto device1 = device_.try_as<ID3D12Device1>()) {
             if (!options_.pipeline_cache_data.empty() && options_.pipeline_cache_data.size() <= (128u << 20))
                 pipeline_library_data_.assign(options_.pipeline_cache_data.begin(), options_.pipeline_cache_data.end());
@@ -399,6 +404,7 @@ namespace conduit::d3d12 {
         f.depth_clip_control = true;
         f.buffer_device_address = true;
         f.bindless = o.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3;
+        f.nonuniform_sampled_textures = f.bindless;
         f.tearing = inst_->tearing;
         f.hdr_output = true;
         f.conservative_raster = o.ConservativeRasterizationTier != D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;

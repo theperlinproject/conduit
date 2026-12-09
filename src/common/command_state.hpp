@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <span>
 #include <cstddef>
@@ -22,6 +23,18 @@ namespace conduit::detail {
         used = (std::max)(used, end);
         dirty = true;
         return true;
+    }
+
+    // Emit only contiguous dirty runs. Handles bit 31 and a fully set mask
+    // without an undefined 32-bit shift.
+    template<class Fn> void for_each_dirty_run(uint32_t dirty, Fn&& emit) {
+        while (dirty) {
+            const uint32_t first = static_cast<uint32_t>(std::countr_zero(dirty));
+            const uint32_t count = static_cast<uint32_t>(std::countr_one(dirty >> first));
+            emit(first, count);
+            const uint32_t run = count == 32 ? ~0u : ((1u << count) - 1u) << first;
+            dirty &= ~run;
+        }
     }
 
     enum class group_update { none, dynamic, full };
@@ -63,6 +76,24 @@ namespace conduit::detail {
         std::array<uint32_t, Capacity> sent_{};
         uint32_t used_ = 0;
         bool valid_ = false;
+    };
+
+    // Graphics and compute have separate root arguments, but one active PSO.
+    template<class Pipeline, class Root> struct native_binding_cache {
+        Pipeline pipeline{};
+        std::array<Root, 2> roots{};
+        bool update_pipeline(Pipeline next) {
+            if (pipeline == next) return false;
+            pipeline = next;
+            return true;
+        }
+        bool update_root(bool compute, Root next) {
+            auto& root = roots[compute];
+            if (root == next) return false;
+            root = next;
+            return true;
+        }
+        void reset() { *this = {}; }
     };
 
     // Cache only a successful validation at an unchanged validator version.

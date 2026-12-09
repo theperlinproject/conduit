@@ -166,6 +166,8 @@ static void test_draw_validation() {
     gp.color_formats[0] = format::bgra8_unorm;
     gp.color_count = 1;
     pipeline_handle pipe = dev->create_graphics_pipeline(gp);
+    CHECK(dev->get_pipeline_status({}) == pipeline_status::invalid);
+    CHECK(dev->get_pipeline_status(pipe) == pipeline_status::ready);
 
     texture_desc td;
     td.format = format::bgra8_unorm;
@@ -194,6 +196,9 @@ static void test_draw_validation() {
     cl->end_rendering();
     dev->submit(queue_type::graphics, cl);
     CHECK(!null_device_take_errors(*dev).empty());
+    dev->destroy(pipe);
+    dev->wait_idle();
+    CHECK(dev->get_pipeline_status(pipe) == pipeline_status::invalid);
 }
 
 static void test_deferred_destroy() {

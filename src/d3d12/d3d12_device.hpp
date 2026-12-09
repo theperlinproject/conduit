@@ -113,6 +113,7 @@ namespace conduit::d3d12 {
         D3D12_GPU_VIRTUAL_ADDRESS address = 0;
         D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
         bool uav = false;
+        uint32_t default_srv = UINT32_MAX, default_uav = UINT32_MAX;
     };
 
     struct view_set {
@@ -129,6 +130,7 @@ namespace conduit::d3d12 {
         DXGI_FORMAT view_format = DXGI_FORMAT_UNKNOWN;
         DXGI_FORMAT dsv_format = DXGI_FORMAT_UNKNOWN;
         uint32_t planes = 1;
+        uint32_t default_srv = UINT32_MAX;
         uint32_t mips = 1;
         uint32_t layers = 1;
         bool external = false;
@@ -155,6 +157,7 @@ namespace conduit::d3d12 {
         uint32_t sampler_count = 0;
         uint32_t dynamic_count = 0;
         std::vector<uint32_t> dynamic_bindings;
+        std::vector<uint32_t> dynamic_slot;
     };
 
     struct bind_group_rec {
@@ -354,13 +357,13 @@ namespace conduit::d3d12 {
             std::array<D3D12_GPU_VIRTUAL_ADDRESS, max_dynamic_offsets> dynamic{};
             uint32_t dynamic_valid = 0;
         };
-        std::array<sent_tables, max_bind_groups> sent_tables_{};
+        std::array<std::array<sent_tables, max_bind_groups>, 2> sent_tables_{};
         ID3D12CommandSignature* signature(bool dispatch, uint32_t stride);
         ID3D12CommandSignature* last_signature_ = nullptr;
         uint32_t last_signature_key_ = ~0u;
         bool have_stencil_ref_ = false;
         std::array<uint32_t, max_push_constant_bytes / 4> push_{};
-        detail::root_constant_cache<max_push_constant_bytes / 4> sent_push_;
+        std::array<detail::root_constant_cache<max_push_constant_bytes / 4>, 2> sent_push_;
         uint32_t push_used_ = 0;
         bool push_dirty_ = false;
         std::array<D3D12_VERTEX_BUFFER_VIEW, max_vertex_streams> vbuffers_{};
@@ -381,8 +384,7 @@ namespace conduit::d3d12 {
         bool invalid_ = false;
         uint32_t target_width_ = 0, target_height_ = 0;
         uint32_t stencil_ref_ = 0;
-        ID3D12RootSignature* bound_root_ = nullptr;
-        bool bound_compute_ = false;
+        detail::native_binding_cache<ID3D12PipelineState*, ID3D12RootSignature*> native_bindings_;
         D3D12_VIEWPORT viewport_{};
         D3D12_RECT scissor_{};
         bool have_viewport_ = false, have_scissor_ = false;
@@ -424,6 +426,7 @@ namespace conduit::d3d12 {
         pipeline_layout_handle create_pipeline_layout(const pipeline_layout_desc& desc) override;
         pipeline_handle create_graphics_pipeline(const graphics_pipeline_desc& desc) override;
         pipeline_handle create_compute_pipeline(const compute_pipeline_desc& desc) override;
+        pipeline_status get_pipeline_status(pipeline_handle h) const override;
         pipeline_handle create_work_graph(const work_graph_desc& desc) override;
         query_set_handle create_query_set(const query_set_desc& desc) override;
 
@@ -517,7 +520,7 @@ namespace conduit::d3d12 {
         std::atomic<int64_t> buffer_bytes_{0}, texture_bytes_{0};
         std::atomic<int32_t> live_buffers_{0}, live_textures_{0}, live_pipelines_{0}, live_groups_{0};
 
-        cpu_descriptor_pool rtv_pool_, dsv_pool_;
+        cpu_descriptor_pool rtv_pool_, dsv_pool_, srv_pool_, buffer_view_pool_;
         range_heap resource_heap_, sampler_heap_;
         std::mutex view_mutex_;
 

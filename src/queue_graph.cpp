@@ -8,8 +8,13 @@ namespace conduit {
         history_.clear(); steps_.clear();
         const auto fail = [&] { steps_.clear(); history_.clear(); return false; };
         steps_.resize(nodes.size());
-        std::array<std::array<size_t, queue_count>, queue_count> waited{};
+        using frontier = std::array<size_t, queue_count>;
+        std::array<frontier, queue_count> waited{};
         for (auto& q : waited) q.fill(no_queue_node);
+        ancestry_.resize(nodes.size());
+        const auto covers = [](size_t have, size_t need) {
+            return have != no_queue_node && have >= need;
+        };
         for (size_t i = 0; i < nodes.size(); ++i) {
             const auto& node = nodes[i];
             if (lane(node.queue) >= queue_count || (node.wait_for_swapchain && node.queue != queue_type::graphics)) return fail();
@@ -36,19 +41,32 @@ namespace conduit {
                     h.writer = i;
                 } else h.readers[lane(node.queue)] = i;
             }
-            // A later submission on this FIFO queue inherits every wait of
-            // an earlier submission. Do not emit a duplicate native wait.
+            // FIFO and a wait on a producer also guarantee everything that
+            // producer waited on. Avoid redundant native fence operations.
             auto& inherited = waited[lane(node.queue)];
+            const auto requested = step.waits;
             for (size_t q = 0; q < queue_count; ++q) {
-                auto& previous = step.waits[q];
+                const auto previous = requested[q];
                 if (previous == no_queue_node) continue;
-                if (inherited[q] != no_queue_node && inherited[q] >= previous) {
-                    previous = no_queue_node;
-                    continue;
+                bool redundant = covers(inherited[q], previous);
+                for (size_t other = 0; !redundant && other < queue_count; ++other) {
+                    const auto dependency = requested[other];
+                    if (other != q && dependency != no_queue_node && dependency > previous)
+                        redundant = covers(ancestry_[dependency][q], previous);
                 }
-                inherited[q] = previous;
-                steps_[previous].signal = true;
+                if (redundant) step.waits[q] = no_queue_node;
             }
+            for (size_t q = 0; q < queue_count; ++q) {
+                const auto previous = step.waits[q];
+                if (previous == no_queue_node) continue;
+                steps_[previous].signal = true;
+                for (size_t p = 0; p < queue_count; ++p) {
+                    const auto value = ancestry_[previous][p];
+                    if (value != no_queue_node && !covers(inherited[p], value)) inherited[p] = value;
+                }
+            }
+            inherited[lane(node.queue)] = i;
+            ancestry_[i] = inherited;
         }
         return true;
     }

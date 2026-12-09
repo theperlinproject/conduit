@@ -101,6 +101,9 @@ namespace conduit {
         // Copy and compute have distinct native queues (not a promise of
         // independent physical engines or concurrent execution).
         bool independent_copy_compute = false;
+        // Fully populated, fixed-size sampled texture arrays may be indexed
+        // nonuniformly even without runtime arrays or partially bound descriptors.
+        bool nonuniform_sampled_textures = false;
     };
 
     struct device_limits {
@@ -283,6 +286,8 @@ namespace conduit {
         bool wait_for_swapchain = true;
     };
 
+    enum class pipeline_status : uint8_t { invalid, pending, ready, failed };
+
     class device {
     public:
         virtual ~device() = default;
@@ -313,6 +318,12 @@ namespace conduit {
         virtual pipeline_layout_handle create_pipeline_layout(const pipeline_layout_desc& desc) = 0;
         virtual pipeline_handle create_graphics_pipeline(const graphics_pipeline_desc& desc) = 0;
         virtual pipeline_handle create_compute_pipeline(const compute_pipeline_desc& desc) = 0;
+        // Nonblocking query on a live pipeline owned by this device. Like other
+        // resource queries, the caller must synchronize against destruction.
+        // Synchronous backends return ready for successfully created handles.
+        virtual pipeline_status get_pipeline_status(pipeline_handle h) const {
+            return h ? pipeline_status::ready : pipeline_status::invalid;
+        }
         // a work graph from a DXIL library (lib_6_8) whose global root signature is the given layout: bound like a
         // compute pipeline, run with command_list::dispatch_graph. null where work graphs are not supported
         virtual pipeline_handle create_work_graph(const work_graph_desc& desc) {

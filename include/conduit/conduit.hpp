@@ -6,3 +6,4 @@
 #include <conduit/vendor.hpp>
 #include <conduit/submission.hpp>
 #include <conduit/queue_graph.hpp>
+#include <conduit/texture_table.hpp>

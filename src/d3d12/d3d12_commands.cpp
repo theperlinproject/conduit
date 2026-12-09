@@ -94,7 +94,7 @@ namespace conduit::d3d12 {
         table_dirty_ = 0;
         bound_tables_ = {};
         sent_tables_ = {};
-        sent_push_.reset();
+        for (auto& cache : sent_push_) cache.reset();
         have_stencil_ref_ = false;
         push_.fill(0);
         push_dirty_ = false;
@@ -114,8 +114,7 @@ namespace conduit::d3d12 {
         pending_resolves_.clear();
         heaps_set_ = false;
         invalid_ = false;
-        bound_root_ = nullptr;
-        bound_compute_ = false;
+        native_bindings_.reset();
         have_viewport_ = have_scissor_ = false;
         stencil_ref_ = 0;
         open_labels_ = 0;
@@ -493,7 +492,7 @@ namespace conduit::d3d12 {
                 dirty_sets_ |= 1u << i;
         table_dirty_ = dirty_sets_;
         push_dirty_ = push_used_ != 0;
-        vertex_dirty_ = vertex_mask_;
+        // OMSetRenderTargets does not change input-assembler buffer views.
     }
 
     void cmd_list::end_rendering() {
@@ -561,8 +560,7 @@ namespace conduit::d3d12 {
             return;
         }
         pipeline_pending_ = false;
-        if (have_pipeline_ && !invalid_ && pipeline_.pso == pso && pipeline_.graph == p->graph.get())
-            return;
+        const bool switched_point = pipeline_.compute != p->compute;
         pipeline_.pso = pso;
         pipeline_.root = p->root_signature.get();
         pipeline_.graph = p->graph.get();
@@ -575,13 +573,14 @@ namespace conduit::d3d12 {
         pipeline_.backing_ready = p->backing_ready.get();
         have_pipeline_ = true;
         pipeline_handle_ = handle;
-        if (pso)
+        if (!invalid_ && pso && native_bindings_.update_pipeline(pso))
             list_->SetPipelineState(pso);
-        if (!p->compute && topology_ != p->topology) {
+        if (!invalid_ && !p->compute && topology_ != p->topology) {
             list_->IASetPrimitiveTopology(p->topology);
             topology_ = p->topology;
         }
-        if (bound_root_ != p->root_signature.get() || bound_compute_ != p->compute) {
+        const bool changed_root = !invalid_ && native_bindings_.update_root(p->compute, p->root_signature.get());
+        if (changed_root) {
             if (!heaps_set_ && queue_ != queue_type::copy) {
                 ID3D12DescriptorHeap* heaps[2] = {device_.resource_heap_.heap(), device_.sampler_heap_.heap()};
                 list_->SetDescriptorHeaps(2, heaps);
@@ -591,10 +590,10 @@ namespace conduit::d3d12 {
                 list_->SetComputeRootSignature(p->root_signature.get());
             else
                 list_->SetGraphicsRootSignature(p->root_signature.get());
-            bound_root_ = p->root_signature.get();
-            sent_tables_ = {};
-            sent_push_.reset();
-            bound_compute_ = p->compute;
+            sent_tables_[p->compute] = {};
+            sent_push_[p->compute].reset();
+        }
+        if (changed_root || switched_point) {
             for (uint32_t i = 0; i < max_bind_groups; i++)
                 if (groups_[i])
                     dirty_sets_ |= 1u << i;
@@ -724,7 +723,7 @@ namespace conduit::d3d12 {
     void cmd_list::invalidate_bound_state() {
         invalid_ = true;
         heaps_set_ = false;
-        bound_root_ = nullptr;
+        native_bindings_.reset();
         topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
         for (uint32_t i = 0; i < max_bind_groups; i++)
             if (groups_[i])
@@ -739,8 +738,10 @@ namespace conduit::d3d12 {
             return;
         if (invalid_) {
             invalid_ = false;
-            if (pipeline_.pso)
+            if (pipeline_.pso) {
                 list_->SetPipelineState(pipeline_.pso);
+                native_bindings_.update_pipeline(pipeline_.pso);
+            }
             if (!heaps_set_ && queue_ != queue_type::copy) {
                 ID3D12DescriptorHeap* heaps[2] = {device_.resource_heap_.heap(), device_.sampler_heap_.heap()};
                 list_->SetDescriptorHeaps(2, heaps);
@@ -750,10 +751,9 @@ namespace conduit::d3d12 {
                 list_->SetComputeRootSignature(pipeline_.root);
             else
                 list_->SetGraphicsRootSignature(pipeline_.root);
-            bound_root_ = pipeline_.root;
+            native_bindings_.update_root(pipeline_.compute, pipeline_.root);
             sent_tables_ = {};
-            sent_push_.reset();
-            bound_compute_ = pipeline_.compute;
+            for (auto& cache : sent_push_) cache.reset();
             if (in_rendering_ && !pipeline_.compute) {
                 list_->IASetPrimitiveTopology(pipeline_.topology);
                 topology_ = pipeline_.topology;
@@ -769,14 +769,11 @@ namespace conduit::d3d12 {
 
         if (vertex_dirty_ && !pipeline_.compute) {
             // each run of adjacent dirty slots goes in one call
-            for (uint32_t dirty = vertex_dirty_; dirty;) {
-                const uint32_t first = static_cast<uint32_t>(std::countr_zero(dirty));
-                const uint32_t count = static_cast<uint32_t>(std::countr_one(dirty >> first));
+            detail::for_each_dirty_run(vertex_dirty_, [&](uint32_t first, uint32_t count) {
                 for (uint32_t i = first; i < first + count; i++)
                     vbuffers_[i].StrideInBytes = pipeline_.strides[i];
                 list_->IASetVertexBuffers(first, count, &vbuffers_[first]);
-                dirty &= ~(((1u << count) - 1u) << first);
-            }
+            });
             vertex_dirty_ = 0;
         }
 
@@ -796,7 +793,7 @@ namespace conduit::d3d12 {
                 const bound_tables& g = bound_tables_[i];
                 // root arguments hold until the root signature is set again, which clears sent_tables_: a table
                 // already in its parameter (groups share deduplicated sampler tables) is not sent twice
-                sent_tables& sent = sent_tables_[i];
+                sent_tables& sent = sent_tables_[pipeline_.compute][i];
                 if ((table_dirty_ & (1u << i)) && layout.table[i] >= 0 && sent.table.ptr != g.table.ptr) {
                     if (pipeline_.compute)
                         list_->SetComputeRootDescriptorTable(layout.table[i], g.table);
@@ -831,7 +828,7 @@ namespace conduit::d3d12 {
             table_dirty_ = 0;
         }
         if (push_dirty_ && layout.push >= 0) {
-            const auto changed = sent_push_.update(std::span(push_).first(layout.push_bytes / 4));
+            const auto changed = sent_push_[pipeline_.compute].update(std::span(push_).first(layout.push_bytes / 4));
             if (changed.count) {
                 if (pipeline_.compute)
                     list_->SetComputeRoot32BitConstants(layout.push, changed.count, push_.data() + changed.first, changed.first);
@@ -964,7 +961,8 @@ namespace conduit::d3d12 {
         dg.NodeCPUInput.pRecords = records;
         dg.NodeCPUInput.RecordStrideInBytes = stride;
         list10->DispatchGraph(&dg);
-        // SetProgram replaced the pipeline state: the next set_pipeline has to bind again
+        // SetProgram replaced the native pipeline; do not reuse its root arguments.
+        native_bindings_.reset();
         have_pipeline_ = false;
         counters_.dispatches++;
     }

@@ -43,6 +43,7 @@ namespace conduit {
         };
         std::unordered_map<uint64_t, history> history_;
         std::vector<queue_graph_step> steps_;
+        std::vector<std::array<size_t, queue_count>> ancestry_;
         std::vector<uint64_t> values_;
         std::vector<command_list*> lists_;
     };

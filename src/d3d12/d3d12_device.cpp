@@ -1,5 +1,9 @@
 #include "d3d12/d3d12_device.hpp"
 #include "common/performance_policy.hpp"
+#include "common/bounded_ring.hpp"
+#include "common/default_texture_view.hpp"
+#include "common/default_buffer_view.hpp"
+#include "common/descriptor_copy_batch.hpp"
 #include <conduit/render_profile.hpp>
 
 #include "d3d12/d3d12_convert.hpp"
@@ -171,6 +175,20 @@ namespace conduit::d3d12 {
                 rec.mapped = static_cast<uint8_t*>(ptr);
         }
         rec.address = rec.resource->GetGPUVirtualAddress();
+        if (detail::cacheable_default_buffer(desc)) {
+            rec.default_srv = buffer_view_pool_.alloc();
+            if (rec.default_srv != UINT32_MAX) {
+                const auto view = buffer_srv(0, desc.size, desc.stride);
+                device_->CreateShaderResourceView(rec.resource.get(), &view, buffer_view_pool_.handle(rec.default_srv));
+            }
+            if (rec.uav) {
+                rec.default_uav = buffer_view_pool_.alloc();
+                if (rec.default_uav != UINT32_MAX) {
+                    const auto view = buffer_uav(0, desc.size, desc.stride);
+                    device_->CreateUnorderedAccessView(rec.resource.get(), nullptr, &view, buffer_view_pool_.handle(rec.default_uav));
+                }
+            }
+        }
         if (!rec.name.empty())
             rec.resource->SetName(widen(rec.name.c_str()).c_str());
         buffer_bytes_ += static_cast<int64_t>(desc.size);
@@ -253,6 +271,22 @@ namespace conduit::d3d12 {
                               rec.planes,
                           D3D12_RESOURCE_STATE_COMMON);
 
+        if (detail::cacheable_default_texture(rec.desc)) {
+            rec.default_srv = srv_pool_.alloc();
+            if (rec.default_srv != UINT32_MAX) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+                sv.Format = rec.view_format;
+                sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                if (desc.dim == texture_dim::tex2d_array) {
+                    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                    sv.Texture2DArray = {0, rec.mips, 0, rec.layers, 0, 0.0f};
+                } else {
+                    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    sv.Texture2D = {0, rec.mips, 0, 0.0f};
+                }
+                device_->CreateShaderResourceView(rec.resource.get(), &sv, srv_pool_.handle(rec.default_srv));
+            }
+        }
         uint64_t bytes = 0;
         for (uint32_t m = 0; m < rec.mips; m++)
             bytes += static_cast<uint64_t>(row_bytes(desc.format, mip_extent(desc.width, m))) *
@@ -431,6 +465,14 @@ namespace conduit::d3d12 {
             report_error("CreateBindLayout: too many dynamic uniform buffers");
             return {};
         }
+        rec.dynamic_slot.resize(rec.entries.size());
+        for (size_t i = 0; i < rec.entries.size(); ++i) {
+            if (rec.entries[i].type == binding_type::uniform_buffer_dynamic) {
+                const auto it = std::lower_bound(rec.dynamic_bindings.begin(), rec.dynamic_bindings.end(),
+                                                 rec.entries[i].binding);
+                rec.dynamic_slot[i] = static_cast<uint32_t>(it - rec.dynamic_bindings.begin());
+            }
+        }
         return bind_layouts_.alloc(std::move(rec));
     }
 
@@ -461,8 +503,9 @@ namespace conduit::d3d12 {
         std::array<sampler_desc, inline_samplers> descs_inline{};
         std::vector<uint32_t> key_heap;
         std::vector<sampler_desc> descs_heap;
-        std::span<uint32_t> sampler_key(key_inline.data(), layout->sampler_count);
-        std::span<sampler_desc> sampler_descs(descs_inline.data(), layout->sampler_count);
+        const uint32_t stack_count = (std::min)(layout->sampler_count, inline_samplers);
+        std::span<uint32_t> sampler_key(key_inline.data(), stack_count);
+        std::span<sampler_desc> sampler_descs(descs_inline.data(), stack_count);
         if (layout->sampler_count > inline_samplers) {
             key_heap.resize(layout->sampler_count);
             descs_heap.resize(layout->sampler_count);
@@ -470,6 +513,16 @@ namespace conduit::d3d12 {
             sampler_descs = descs_heap;
         }
 
+        detail::descriptor_copy_batch<D3D12_CPU_DESCRIPTOR_HANDLE> cachedCopies;
+        const auto flushCopies = [&](uint32_t at, std::span<const D3D12_CPU_DESCRIPTOR_HANDLE> src) {
+            const UINT count = static_cast<UINT>(src.size());
+            const auto dst = resource_heap_.cpu(at);
+            if (count == 1)
+                device_->CopyDescriptorsSimple(1, dst, src[0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            else
+                device_->CopyDescriptors(1, &dst, &count, count, src.data(), nullptr,
+                                         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        };
         for (const bind_group_entry& e : desc.entries) {
             const size_t index = layout->lookup.find(e.binding);
             if (index == binding_lookup::missing) {
@@ -503,15 +556,19 @@ namespace conduit::d3d12 {
                 }
                 const uint64_t size = e.buffer.size ? e.buffer.size : b->desc.size - e.buffer.offset;
                 if (le.type == binding_type::uniform_buffer_dynamic) {
-                    const auto it =
-                        std::find(layout->dynamic_bindings.begin(), layout->dynamic_bindings.end(), le.binding);
-                    rec.dynamic_base[static_cast<size_t>(it - layout->dynamic_bindings.begin())] =
+                    rec.dynamic_base[layout->dynamic_slot[index]] =
                         b->address + e.buffer.offset;
                 } else if (le.type == binding_type::uniform_buffer) {
+                    cachedCopies.flush(flushCopies);
                     D3D12_CONSTANT_BUFFER_VIEW_DESC cv{b->address + e.buffer.offset,
                                                        static_cast<UINT>(align_up(size, 256))};
                     device_->CreateConstantBufferView(&cv, resource_heap_.cpu(rec.table_offset + slot_index));
                 } else if (le.type == binding_type::storage_buffer) {
+                    if (b->default_srv != UINT32_MAX && detail::default_buffer_view(b->desc, e.buffer)) {
+                        cachedCopies.push(rec.table_offset + slot_index, buffer_view_pool_.handle(b->default_srv), flushCopies);
+                        break;
+                    }
+                    cachedCopies.flush(flushCopies);
                     const auto sv = buffer_srv(e.buffer.offset, size, b->desc.stride);
                     device_->CreateShaderResourceView(b->resource.get(), &sv,
                                                       resource_heap_.cpu(rec.table_offset + slot_index));
@@ -520,6 +577,11 @@ namespace conduit::d3d12 {
                                  " is read-write storage on cpu-visible memory, which d3d12 cannot write");
                     continue;
                 } else {
+                    if (b->default_uav != UINT32_MAX && detail::default_buffer_view(b->desc, e.buffer)) {
+                        cachedCopies.push(rec.table_offset + slot_index, buffer_view_pool_.handle(b->default_uav), flushCopies);
+                        break;
+                    }
+                    cachedCopies.flush(flushCopies);
                     const auto uv = buffer_uav(e.buffer.offset, size, b->desc.stride);
                     device_->CreateUnorderedAccessView(b->resource.get(), nullptr, &uv,
                                                        resource_heap_.cpu(rec.table_offset + slot_index));
@@ -543,6 +605,12 @@ namespace conduit::d3d12 {
                 }
                 const subresource_range r = resolve_range(e.texture.range, t->desc);
                 const texture_dim dim = e.texture.view_dim != texture_dim::tex2d ? e.texture.view_dim : le.view_dim;
+                if (le.type == binding_type::sampled_texture && t->default_srv != UINT32_MAX &&
+                    detail::default_texture_view(t->desc, e.texture, dim, r)) {
+                    cachedCopies.push(rec.table_offset + slot_index, srv_pool_.handle(t->default_srv), flushCopies);
+                    break;
+                }
+                cachedCopies.flush(flushCopies);
                 const format_map override = map_format(e.texture.format);
                 const DXGI_FORMAT fmt = e.texture.stencil                     ? map_format(t->desc.format).stencil_view
                                         : e.texture.format != format::unknown ? override.view
@@ -620,6 +688,7 @@ namespace conduit::d3d12 {
             }
         }
 
+        cachedCopies.flush(flushCopies);
         if (layout->sampler_count)
             rec.sampler_table = acquire_sampler_table(sampler_key, sampler_descs, rec.sampler_offset);
         live_groups_++;
@@ -632,8 +701,8 @@ namespace conduit::d3d12 {
     }
 
     bool device::ring_alloc(uint32_t slot, uint32_t count, uint32_t& offset) {
-        const uint32_t at = ring_used_[slot].fetch_add(count, std::memory_order_relaxed);
-        if (at > ring_per_slot_ || count > ring_per_slot_ - at)
+        uint32_t at = 0;
+        if (!detail::reserve_bounded(ring_used_[slot], ring_per_slot_, count, at))
             return false;
         offset = ring_base_ + slot * ring_per_slot_ + at;
         return true;
@@ -872,6 +941,14 @@ namespace conduit::d3d12 {
         if (state < 0 && !b.reported.exchange(true))
             report_error(b.error);
         return nullptr;
+    }
+
+    pipeline_status device::get_pipeline_status(pipeline_handle h) const {
+        const auto* p = pipelines_.get(h);
+        if (!p) return pipeline_status::invalid;
+        if (!p->build) return (p->pso || p->graph) ? pipeline_status::ready : pipeline_status::failed;
+        const int state = p->build->state.load(std::memory_order_acquire);
+        return state == 0 ? pipeline_status::pending : state > 0 ? pipeline_status::ready : pipeline_status::failed;
     }
 
     pipeline_handle device::create_graphics_pipeline(const graphics_pipeline_desc& desc) {
@@ -1214,7 +1291,11 @@ namespace conduit::d3d12 {
         live_buffers_--;
         if (use_validator_)
             validator_.on_destroy(h);
-        retire([rec = std::move(rec)]() mutable { rec = buffer_rec{}; });
+        retire([this, rec = std::move(rec)]() mutable {
+            if (rec.default_srv != UINT32_MAX) buffer_view_pool_.free(rec.default_srv);
+            if (rec.default_uav != UINT32_MAX) buffer_view_pool_.free(rec.default_uav);
+            rec = buffer_rec{};
+        });
     }
 
     void device::destroy(texture_handle h) {
@@ -1230,6 +1311,7 @@ namespace conduit::d3d12 {
                 rtv_pool_.free(v);
             for (auto& [k, v] : rec.views.dsv)
                 dsv_pool_.free(v);
+            if (rec.default_srv != UINT32_MAX) srv_pool_.free(rec.default_srv);
             rec = texture_rec{};
         });
     }

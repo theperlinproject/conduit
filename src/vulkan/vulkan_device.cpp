@@ -1,3 +1,4 @@
+#include "common/descriptor_write_batch.hpp"
 #include "vulkan/vulkan_device.hpp"
 #include "common/performance_policy.hpp"
 #include <conduit/render_profile.hpp>
@@ -532,6 +533,7 @@ namespace conduit::vk {
         caps_.features.shader_float64 = ef.shaderFloat64;
         caps_.features.depth_clip_control = depth_clip_enable_;
         caps_.features.bindless = f_runtime_array && f_partially_bound && f_nonuniform;
+        caps_.features.nonuniform_sampled_textures = f_nonuniform;
         caps_.features.enhanced_barriers = sync2_;
         caps_.features.timestamp_queries = phys_.props.limits.timestampComputeAndGraphics != 0;
         caps_.features.pipeline_cache_blob = pipeline_cache_ != VK_NULL_HANDLE;
@@ -1243,6 +1245,10 @@ namespace conduit::vk {
                 report_error("CreateBindGroup: binding " + std::to_string(e.binding) + " is not in the layout");
                 continue;
             }
+            if (e.array_index >= (std::max)(1u, le->count)) {
+                report_error("CreateBindGroup: descriptor array index out of range");
+                continue;
+            }
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstSet = rec.set;
             w.dstBinding = e.binding;
@@ -1314,7 +1320,7 @@ namespace conduit::vk {
                 break;
             }
             }
-            writes[write_count++] = w;
+            detail::append_descriptor_write(writes, write_count, w);
         }
         if (write_count)
             fn_.vkUpdateDescriptorSets(device_, write_count, writes, 0, nullptr);
@@ -1444,6 +1450,14 @@ namespace conduit::vk {
         if (state < 0 && !b.reported.exchange(true))
             report_error(b.error);
         return VK_NULL_HANDLE;
+    }
+
+    pipeline_status device::get_pipeline_status(pipeline_handle h) const {
+        const auto* p = pipelines_.get(h);
+        if (!p) return pipeline_status::invalid;
+        if (!p->build) return (p->pipeline != VK_NULL_HANDLE) ? pipeline_status::ready : pipeline_status::failed;
+        const int state = p->build->state.load(std::memory_order_acquire);
+        return state == 0 ? pipeline_status::pending : state > 0 ? pipeline_status::ready : pipeline_status::failed;
     }
 
     pipeline_handle device::create_graphics_pipeline(const graphics_pipeline_desc& desc) {
