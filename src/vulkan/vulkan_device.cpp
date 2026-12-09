@@ -1327,6 +1327,10 @@ namespace conduit::vk {
     }
 
     pipeline_layout_handle device::create_pipeline_layout(const pipeline_layout_desc& desc) {
+        if (desc.push_constant_bytes > caps_.limits.max_push_constant_bytes || (desc.push_constant_bytes & 3u)) {
+            report_error("CreatePipelineLayout: invalid push constant byte count");
+            return {};
+        }
         pipeline_layout_rec rec;
         rec.sets = desc.sets;
         std::vector<VkDescriptorSetLayout> sets;

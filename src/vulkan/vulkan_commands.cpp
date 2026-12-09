@@ -47,6 +47,7 @@ namespace conduit::vk {
         layout_sets_ = 0xFu;
         dirty_sets_ = 0;
         push_.fill(0);
+        sent_push_.reset();
         push_dirty_ = false;
         push_used_ = 0;
         color_formats_.fill(format::unknown);
@@ -510,6 +511,7 @@ namespace conduit::vk {
         for (uint32_t i = 0; i < max_bind_groups; i++)
             if (groups_[i])
                 dirty_sets_ |= 1u << i;
+        sent_push_.reset();
         push_dirty_ = push_used_ != 0;
     }
 
@@ -551,6 +553,7 @@ namespace conduit::vk {
             for (uint32_t i = 0; i < max_bind_groups; i++)
                 if (groups_[i])
                     dirty_sets_ |= 1u << i;
+            sent_push_.reset();
             push_dirty_ = push_used_ != 0;
             layout_sets_ = 0xFu;
             if (const pipeline_layout_rec* layout = device_.pipeline_layouts_.get(p->layout_handle)) {
@@ -674,6 +677,7 @@ namespace conduit::vk {
         for (uint32_t i = 0; i < max_bind_groups; i++)
             if (groups_[i])
                 dirty_sets_ |= 1u << i;
+        sent_push_.reset();
         push_dirty_ = push_used_ != 0;
     }
 
@@ -738,8 +742,10 @@ namespace conduit::vk {
             dirty_sets_ = 0;
         }
         if (push_dirty_ && pipeline_.push_bytes) {
-            device_.fn_.vkCmdPushConstants(cmd_, pipeline_.layout, pipeline_.push_stages, 0, pipeline_.push_bytes,
-                                           push_.data());
+            const auto changed = sent_push_.update(std::span(push_).first(pipeline_.push_bytes / 4));
+            if (changed.count)
+                device_.fn_.vkCmdPushConstants(cmd_, pipeline_.layout, pipeline_.push_stages,
+                                               changed.first * 4, changed.count * 4, push_.data() + changed.first);
             push_dirty_ = false;
         }
     }

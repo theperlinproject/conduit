@@ -374,41 +374,23 @@ namespace conduit::d3d12 {
     int device::acquire_sampler_table(std::span<const uint32_t> key, std::span<const sampler_desc> descs,
                                       uint32_t& offset) {
         std::lock_guard lock(sampler_mutex_);
-        for (size_t i = 0; i < sampler_tables_.size(); i++)
-            if (sampler_tables_[i].refs > 0 && std::ranges::equal(sampler_tables_[i].key, key)) {
-                sampler_tables_[i].refs++;
-                offset = sampler_tables_[i].offset;
-                return static_cast<int>(i);
+        return sampler_tables_.acquire(key, offset, [&](uint32_t& at) {
+            if (!sampler_heap_.alloc(static_cast<uint32_t>(descs.size()), at)) {
+                report_error("sampler descriptor heap exhausted");
+                return false;
             }
-        if (!sampler_heap_.alloc(static_cast<uint32_t>(descs.size()), offset)) {
-            report_error("sampler descriptor heap exhausted");
-            return -1;
-        }
-        for (size_t i = 0; i < descs.size(); i++)
-            write_sampler_desc(sampler_heap_.cpu(offset + static_cast<uint32_t>(i)), descs[i]);
-        sampler_table table;
-        table.offset = offset;
-        table.count = static_cast<uint32_t>(descs.size());
-        table.refs = 1;
-        table.key.assign(key.begin(), key.end());
-        for (size_t i = 0; i < sampler_tables_.size(); i++)
-            if (sampler_tables_[i].refs == 0) {
-                sampler_tables_[i] = std::move(table);
-                return static_cast<int>(i);
-            }
-        sampler_tables_.push_back(std::move(table));
-        return static_cast<int>(sampler_tables_.size() - 1);
+            for (size_t i = 0; i < descs.size(); i++)
+                write_sampler_desc(sampler_heap_.cpu(at + static_cast<uint32_t>(i)), descs[i]);
+            return true;
+        });
     }
 
     void device::release_sampler_table(int index) {
-        if (index < 0)
-            return;
+        if (index < 0) return;
         std::lock_guard lock(sampler_mutex_);
-        sampler_table& t = sampler_tables_[static_cast<size_t>(index)];
-        if (--t.refs == 0) {
-            sampler_heap_.free(t.offset, t.count);
-            t.key.clear();
-        }
+        sampler_tables_.release(index, [&](uint32_t offset, uint32_t count) {
+            sampler_heap_.free(offset, count);
+        });
     }
 
     shader_handle device::create_shader(const shader_desc& desc) {

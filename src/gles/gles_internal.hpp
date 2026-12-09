@@ -119,6 +119,7 @@ namespace conduit::gles {
         std::array<std::vector<layout_slot>, max_bind_groups> sets;
         // Only bindings requiring buffer/image work; sampled textures are handled separately.
         std::array<std::vector<uint32_t>, max_bind_groups> resource_bindings;
+        std::array<std::vector<uint32_t>, max_bind_groups> dynamic_bindings;
         uint32_t uniform_blocks = 0;
         uint32_t storage_blocks = 0;
         uint32_t images = 0;

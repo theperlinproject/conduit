@@ -5,7 +5,9 @@
 #include "common/counters.hpp"
 #include "common/handle_pool.hpp"
 #include "common/retire_queue.hpp"
+#include "common/sampler_table_cache.hpp"
 #include "common/state_validator.hpp"
+#include "common/subresource_states.hpp"
 #include "common/util.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -131,7 +133,7 @@ namespace conduit::d3d12 {
         uint32_t layers = 1;
         bool external = false;
         bool simultaneous = false;
-        std::vector<D3D12_RESOURCE_STATES> states;
+        detail::subresource_states<D3D12_RESOURCE_STATES> states;
         view_set views;
     };
 
@@ -153,13 +155,6 @@ namespace conduit::d3d12 {
         uint32_t sampler_count = 0;
         uint32_t dynamic_count = 0;
         std::vector<uint32_t> dynamic_bindings;
-    };
-
-    struct sampler_table {
-        uint32_t offset = 0;
-        uint32_t count = 0;
-        uint32_t refs = 0;
-        std::vector<uint32_t> key;
     };
 
     struct bind_group_rec {
@@ -365,6 +360,7 @@ namespace conduit::d3d12 {
         uint32_t last_signature_key_ = ~0u;
         bool have_stencil_ref_ = false;
         std::array<uint32_t, max_push_constant_bytes / 4> push_{};
+        detail::root_constant_cache<max_push_constant_bytes / 4> sent_push_;
         uint32_t push_used_ = 0;
         bool push_dirty_ = false;
         std::array<D3D12_VERTEX_BUFFER_VIEW, max_vertex_streams> vbuffers_{};
@@ -537,7 +533,7 @@ namespace conduit::d3d12 {
 
         std::mutex sampler_mutex_;
         std::vector<std::pair<sampler_desc, sampler_handle>> sampler_cache_;
-        std::vector<sampler_table> sampler_tables_;
+        detail::sampler_table_cache<> sampler_tables_;
 
         std::mutex signature_mutex_;
         std::unordered_map<uint64_t, winrt::com_ptr<ID3D12CommandSignature>> signatures_;

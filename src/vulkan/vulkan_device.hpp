@@ -278,7 +278,8 @@ namespace conduit::vk {
         std::array<VkDescriptorSet, max_bind_groups> native_sets_{};
         uint32_t layout_sets_ = 0xFu;
         uint32_t dirty_sets_ = 0;
-        std::array<uint8_t, max_push_constant_bytes> push_{};
+        std::array<uint32_t, max_push_constant_bytes / 4> push_{};
+        detail::root_constant_cache<max_push_constant_bytes / 4> sent_push_;
         bool push_dirty_ = false;
         uint32_t push_used_ = 0;
         std::array<format, max_color_targets> color_formats_{};

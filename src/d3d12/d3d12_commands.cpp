@@ -22,28 +22,34 @@ namespace conduit::d3d12 {
 
         void transition_texture(std::vector<D3D12_RESOURCE_BARRIER>& out, texture_rec& t, const subresource_range& r,
                                 D3D12_RESOURCE_STATES after) {
-            if (t.simultaneous)
+            if (t.simultaneous || t.states.is_uniform(after))
                 return;
             const bool whole =
                 r.base_mip == 0 && r.mip_count == t.mips && r.base_layer == 0 && r.layer_count == t.layers;
-            if (whole && std::all_of(t.states.begin(), t.states.end(),
-                                     [&](D3D12_RESOURCE_STATES s) { return s == t.states[0]; })) {
-                if (t.states[0] != after) {
-                    out.push_back(
-                        make_transition(t.resource.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, t.states[0], after));
-                    std::fill(t.states.begin(), t.states.end(), after);
+            if (whole) {
+                if (const auto before = t.states.uniform()) {
+                    if (*before != after) {
+                        out.push_back(make_transition(t.resource.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                      *before, after));
+                        t.states.assign(t.states.size(), after);
+                    }
+                    return;
                 }
+                t.states.for_each_not(after, [&](size_t sub, D3D12_RESOURCE_STATES before) {
+                    out.push_back(make_transition(t.resource.get(), static_cast<UINT>(sub), before, after));
+                });
+                t.states.assign(t.states.size(), after);
                 return;
             }
             for (uint32_t plane = 0; plane < t.planes; plane++)
                 for (uint32_t layer = r.base_layer; layer < r.base_layer + r.layer_count; layer++)
                     for (uint32_t mip = r.base_mip; mip < r.base_mip + r.mip_count; mip++) {
                         const UINT sub = subresource_index(mip, layer, plane, t.mips, t.layers);
-                        D3D12_RESOURCE_STATES& cur = t.states[sub];
+                        const auto cur = t.states.get(sub);
                         if (cur == after)
                             continue;
                         out.push_back(make_transition(t.resource.get(), sub, cur, after));
-                        cur = after;
+                        t.states.set(sub, after);
                     }
         }
 
@@ -88,6 +94,7 @@ namespace conduit::d3d12 {
         table_dirty_ = 0;
         bound_tables_ = {};
         sent_tables_ = {};
+        sent_push_.reset();
         have_stencil_ref_ = false;
         push_.fill(0);
         push_dirty_ = false;
@@ -521,11 +528,11 @@ namespace conduit::d3d12 {
             for (size_t i = 0; i < in.size(); i++) {
                 D3D12_RESOURCE_TRANSITION_BARRIER& t = in[i].Transition;
                 std::swap(t.StateBefore, t.StateAfter);
-                std::vector<D3D12_RESOURCE_STATES>& states = (i < src_barriers ? s : d)->states;
+                auto& states = (i < src_barriers ? s : d)->states;
                 if (t.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
-                    std::fill(states.begin(), states.end(), t.StateAfter);
+                    states.assign(states.size(), t.StateAfter);
                 else
-                    states[t.Subresource] = t.StateAfter;
+                    states.set(t.Subresource, t.StateAfter);
             }
             list_->ResourceBarrier(static_cast<UINT>(in.size()), in.data());
         }
@@ -586,6 +593,7 @@ namespace conduit::d3d12 {
                 list_->SetGraphicsRootSignature(p->root_signature.get());
             bound_root_ = p->root_signature.get();
             sent_tables_ = {};
+            sent_push_.reset();
             bound_compute_ = p->compute;
             for (uint32_t i = 0; i < max_bind_groups; i++)
                 if (groups_[i])
@@ -744,6 +752,7 @@ namespace conduit::d3d12 {
                 list_->SetGraphicsRootSignature(pipeline_.root);
             bound_root_ = pipeline_.root;
             sent_tables_ = {};
+            sent_push_.reset();
             bound_compute_ = pipeline_.compute;
             if (in_rendering_ && !pipeline_.compute) {
                 list_->IASetPrimitiveTopology(pipeline_.topology);
@@ -822,11 +831,13 @@ namespace conduit::d3d12 {
             table_dirty_ = 0;
         }
         if (push_dirty_ && layout.push >= 0) {
-            const UINT words = layout.push_bytes / 4;
-            if (pipeline_.compute)
-                list_->SetComputeRoot32BitConstants(layout.push, words, push_.data(), 0);
-            else
-                list_->SetGraphicsRoot32BitConstants(layout.push, words, push_.data(), 0);
+            const auto changed = sent_push_.update(std::span(push_).first(layout.push_bytes / 4));
+            if (changed.count) {
+                if (pipeline_.compute)
+                    list_->SetComputeRoot32BitConstants(layout.push, changed.count, push_.data() + changed.first, changed.first);
+                else
+                    list_->SetGraphicsRoot32BitConstants(layout.push, changed.count, push_.data() + changed.first, changed.first);
+            }
             push_dirty_ = false;
         }
     }

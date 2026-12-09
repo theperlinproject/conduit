@@ -1,5 +1,7 @@
 #pragma once
 #include <algorithm>
+#include <array>
+#include <span>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -21,6 +23,47 @@ namespace conduit::detail {
         dirty = true;
         return true;
     }
+
+    enum class group_update { none, dynamic, full };
+
+    // The recorded command stream is byte-aligned. Compare its offsets
+    // without an unaligned uint32_t load; a pending full rebind remains full.
+    template<size_t Capacity>
+    group_update update_group_offsets(bool group_changed, std::array<uint32_t, Capacity>& offsets,
+                                      uint32_t& count, const uint8_t* next, uint32_t next_count) {
+        next_count = (std::min)(next_count, static_cast<uint32_t>(Capacity));
+        const size_t bytes = size_t{next_count} * sizeof(uint32_t);
+        if (!group_changed && count == next_count && (!bytes || std::memcmp(offsets.data(), next, bytes) == 0))
+            return group_update::none;
+        if (bytes) std::memcpy(offsets.data(), next, bytes);
+        count = next_count;
+        return group_changed ? group_update::full : group_update::dynamic;
+    }
+
+    struct constant_range { uint32_t first = 0, count = 0; };
+
+    // Native constants persist until the signature/layout/native state changes.
+    // A single contiguous update avoids additional API calls for sparse changes.
+    template<size_t Capacity> class root_constant_cache {
+    public:
+        void reset() { valid_ = false; }
+        constant_range update(std::span<const uint32_t> words) {
+            if (words.size() > Capacity) return {};
+            uint32_t first = 0, end = static_cast<uint32_t>(words.size());
+            if (valid_ && used_ == end) {
+                while (first < end && words[first] == sent_[first]) ++first;
+                while (end > first && words[end - 1] == sent_[end - 1]) --end;
+            }
+            std::copy(words.begin() + first, words.begin() + end, sent_.begin() + first);
+            valid_ = true;
+            used_ = static_cast<uint32_t>(words.size());
+            return {first, end - first};
+        }
+    private:
+        std::array<uint32_t, Capacity> sent_{};
+        uint32_t used_ = 0;
+        bool valid_ = false;
+    };
 
     // Cache only a successful validation at an unchanged validator version.
     // Failed checks and concurrent version changes are never cached.

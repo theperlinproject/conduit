@@ -1,4 +1,5 @@
 #include <conduit/submission.hpp>
+#include "common/command_state.hpp"
 #include "common/reusable_scratch.hpp"
 #include "gles/gles_internal.hpp"
 #include "gles/webgl_buffer_policy.hpp"
@@ -663,7 +664,7 @@ namespace conduit::gles {
                     dev_.resync();
                     pipeline_dirty_ = true;
                     attribs_dirty_ = true;
-                    sets_dirty_ = 0xF;
+                    sets_dirty_ = full_sets_dirty_ = 0xF;
                     samplers_dirty_ = true;
                     push_dirty_ = true;
                     stencil_dirty_ = true;
@@ -1377,7 +1378,7 @@ namespace conduit::gles {
                 samplers_dirty_ = true;
                 if (!previous || !(previous->layout == p->layout)) {
                     layout_ = dev_.pipeline_layout_of(p->layout);
-                    sets_dirty_ = 0xF;
+                    sets_dirty_ = full_sets_dirty_ = 0xF;
                     push_dirty_ = true;
                 }
             }
@@ -1499,25 +1500,27 @@ namespace conduit::gles {
                 if (a.set >= max_bind_groups)
                     return;
                 bound& b = sets_[a.set];
-                // a new dynamic offset leaves the textures where they are
-                if (!(b.group == a.group)) {
+                const auto update = detail::update_group_offsets(b.group != a.group, b.offsets, b.offset_count,
+                                                                 offsets, a.count);
+                if (update == detail::group_update::none)
+                    return;
+                if (update == detail::group_update::full) {
                     samplers_dirty_ = true;
                     b.resolved = dev_.group_of(a.group);
+                    b.group = a.group;
+                    full_sets_dirty_ |= 1u << a.set;
                 }
-                b.group = a.group;
-                b.offset_count = std::min<uint32_t>(a.count, max_dynamic_offsets);
-                for (uint32_t i = 0; i < b.offset_count; i++)
-                    std::memcpy(&b.offsets[i], offsets + i * 4, 4);
                 sets_dirty_ |= 1u << a.set;
             }
 
-            void bind_buffers(uint32_t set, const pipeline_layout& layout) {
+            void bind_buffers(uint32_t set, const pipeline_layout& layout, bool full) {
                 const bound& b = sets_[set];
                 const bind_group* g = b.resolved;
                 if (!g)
                     return;
                 const std::vector<layout_slot>& slots = layout.sets[set];
-                for (uint32_t binding : layout.resource_bindings[set]) {
+                const auto& bindings = full ? layout.resource_bindings[set] : layout.dynamic_bindings[set];
+                for (uint32_t binding : bindings) {
                     const layout_slot& slot = slots[binding];
                     const bind_group_entry* e = g->find(binding);
                     if (!e)
@@ -1676,9 +1679,9 @@ namespace conduit::gles {
                     return false;
                 if (sets_dirty_) {
                     for (uint32_t s = 0; s < max_bind_groups; s++)
-                        if ((sets_dirty_ & (1u << s)) && !layout->resource_bindings[s].empty())
-                            bind_buffers(s, *layout);
-                    sets_dirty_ = 0;
+                        if (sets_dirty_ & (1u << s))
+                            bind_buffers(s, *layout, (full_sets_dirty_ & (1u << s)) != 0);
+                    sets_dirty_ = full_sets_dirty_ = 0;
                 }
                 if (samplers_dirty_) {
                     bind_samplers();
@@ -1978,7 +1981,7 @@ namespace conduit::gles {
             pipeline_handle pipeline_handle_;
             bool pipeline_dirty_ = true;
             std::array<bound, max_bind_groups> sets_{};
-            uint32_t sets_dirty_ = 0xF;
+            uint32_t sets_dirty_ = 0xF, full_sets_dirty_ = 0xF;
             bool samplers_dirty_ = true;
             std::array<uint8_t, max_push_constant_bytes> push_{};
             bool push_dirty_ = true;

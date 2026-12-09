@@ -239,6 +239,8 @@ namespace conduit::gles {
                     slot.type == binding_type::uniform_buffer_dynamic || slot.type == binding_type::storage_buffer ||
                     slot.type == binding_type::storage_buffer_rw || slot.type == binding_type::storage_texture_rw))
                     l.resource_bindings[s].push_back(binding);
+                if (slot.present && slot.type == binding_type::uniform_buffer_dynamic)
+                    l.dynamic_bindings[s].push_back(binding);
             }
         }
         if (desc.push_constant_bytes) {
