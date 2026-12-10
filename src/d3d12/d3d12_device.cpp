@@ -248,7 +248,7 @@ namespace conduit::d3d12 {
         const D3D12_CLEAR_VALUE* p_clear = nullptr;
         if (has(desc.usage, texture_usage::depth_target)) {
             clear.Format = fm.dsv;
-            clear.DepthStencil = {1.0f, 0};
+            clear.DepthStencil = {desc.optimized_depth_clear, 0};
             p_clear = &clear;
         } else if (has(desc.usage, texture_usage::color_target)) {
             clear.Format = fm.view;

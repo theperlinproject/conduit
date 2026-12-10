@@ -210,6 +210,8 @@ namespace conduit {
         // or linear twin. a texture that can be reinterpreted loses framebuffer compression on most gpus, so
         // only the textures that say so here can be
         conduit::format view_format = conduit::format::unknown;
+        // Match the most common depth clear (0 for reversed Z, 1 for conventional Z).
+        float optimized_depth_clear = 1.0f;
     };
 
     struct subresource_range {

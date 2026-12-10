@@ -240,6 +240,36 @@ static void test_parallel(device& dev) {
             if (!independent || count == 1) CHECK(ctx[i].recorder_thread == std::this_thread::get_id());
         }
     }
+    // Short batches may finish before a worker wakes. Immediately start
+    // another epoch and verify that late workers cannot touch old job data.
+    const auto shared = make_buffer(dev, 16, buffer_usage::copy_dst, memory_class::readback);
+    std::array<context, 3> shortCtx{};
+    std::array<recording_job, 3> shortJobs{};
+    for (size_t i = 0; i < shortJobs.size(); ++i) {
+        shortCtx[i] = {shared, 0, &seen, {}};
+        shortJobs[i] = {[](command_list& cl, void* ptr) noexcept {
+            auto& c = *static_cast<context*>(ptr);
+            cl.fill_buffer(c.buffer, 0, 16, c.value);
+            c.seen->fetch_add(1, std::memory_order_relaxed);
+        }, &shortCtx[i]};
+    }
+    for (uint32_t round = 0; round < 2000; ++round) {
+        const size_t count = 2 + round % 2;
+        const auto before = seen.load();
+        for (size_t i = 0; i < count; ++i)
+            shortCtx[i].value = round * 4 + static_cast<uint32_t>(i);
+        dev.begin_frame();
+        const auto lists = recorder.record(dev, queue_type::graphics, std::span(shortJobs).first(count), true);
+        CHECK(lists.size() == count);
+        for (auto* list : lists) CHECK(list != nullptr);
+        dev.submit(queue_type::graphics, submit_desc{lists, {}, {}});
+        dev.end_frame();
+        CHECK(seen.load() == before + count);
+        uint32_t value = UINT32_MAX;
+        std::memcpy(&value, dev.map(shared), 4);
+        CHECK(value == shortCtx[count - 1].value);
+    }
+    dev.destroy(shared);
     CHECK(null_device_take_errors(dev).empty());
     for (const auto& c : ctx) dev.destroy(c.buffer);
     dev.wait_idle();

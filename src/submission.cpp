@@ -321,7 +321,7 @@ namespace conduit {
         std::span<const recording_job> jobs;
         device* dev = nullptr;
         queue_type queue = queue_type::graphics;
-        size_t epoch = 0, remaining = 0, active = 0;
+        size_t epoch = 0, running = 0, active = 0;
         bool stop = false;
 
         explicit impl(uint32_t count) {
@@ -377,10 +377,11 @@ namespace conduit {
                 if (stop)
                     return;
                 seen = epoch;
+                ++running;
                 lock.unlock();
                 run();
                 lock.lock();
-                if (--remaining == 0)
+                if (--running == 0)
                     done.notify_one();
             }
         }
@@ -408,13 +409,17 @@ namespace conduit {
             // The caller records work too. Wake at most one worker per
             // remaining job instead of making the entire pool contend for it.
             const size_t active = std::min(p.pool.size(), jobs.size() - 1);
-            { std::lock_guard lock(p.mutex); p.active = p.remaining = active; ++p.epoch; }
+            { std::lock_guard lock(p.mutex); p.active = active; ++p.epoch; }
             for (size_t i = 0; i < active; ++i) p.wake[i].notify_one();
         }
         p.run();
         {
             std::unique_lock lock(p.mutex);
-            p.done.wait(lock, [&] { return p.remaining == 0; });
+            // All indices have been claimed. Close admission before waiting:
+            // a worker that has not started cannot hold up a completed batch.
+            // Workers already recording must finish before jobs/lists are reused.
+            p.active = 0;
+            p.done.wait(lock, [&] { return p.running == 0; });
         }
         return p.lists;
     }
