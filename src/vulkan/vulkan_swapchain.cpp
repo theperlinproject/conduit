@@ -101,6 +101,7 @@ namespace conduit::vk {
         swapchain(vk::device& device, const swapchain_desc& desc) : dev_(device), desc_(desc) {}
 
         ~swapchain() override {
+            drain_acquire();
             dev_.fn_.vkDeviceWaitIdle(dev_.device_);
             destroy();
             for (VkSemaphore s : acquire_sems_)
@@ -124,22 +125,18 @@ namespace conduit::vk {
         }
 
         bool acquire(image& out) override {
-            if (surface_lost_) {
-                surface_lost_ = false;
-                dev_.fn_.vkDeviceWaitIdle(dev_.device_);
-                destroy();
-                if (surface_)
-                    vkDestroySurfaceKHR(dev_.inst_->instance, surface_, nullptr);
-                surface_ = create_surface(dev_.inst_->instance, desc_.window);
-                if (!surface_)
-                    return false;
-                needs_rebuild_ = true;
-            }
+            out = {};
+            if (!desc_.width || !desc_.height)
+                return false;
+            if (!recover_surface())
+                return false;
             if (swapchain_ && !needs_rebuild_) {
                 // some drivers keep handing out stale-sized images without ever reporting out-of-date
                 VkSurfaceCapabilitiesKHR caps{};
-                if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(dev_.physical_, surface_, &caps) == VK_SUCCESS &&
-                    caps.currentExtent.width != 0xFFFFFFFFu) {
+                const VkResult result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(dev_.physical_, surface_, &caps);
+                if (!surface_result(result))
+                    return false;
+                if (caps.currentExtent.width != 0xFFFFFFFFu) {
                     if (!caps.currentExtent.width || !caps.currentExtent.height)
                         return false;
                     if (caps.currentExtent.width != extent_.width || caps.currentExtent.height != extent_.height)
@@ -148,8 +145,13 @@ namespace conduit::vk {
             }
             if (!swapchain_)
                 needs_rebuild_ = true;
-            if (needs_rebuild_) {
-                needs_rebuild_ = false;
+            if (needs_rebuild_ && !build(desc_.width, desc_.height))
+                return false;
+            if (acquire_sems_.empty() || handles_.empty())
+                return false;
+            // If a caller skipped presentation, consume the outstanding wait
+            // and rebuild instead of acquiring additional images forever.
+            if (acquired_) {
                 if (!build(desc_.width, desc_.height))
                     return false;
             }
@@ -163,6 +165,11 @@ namespace conduit::vk {
                         needs_rebuild_ = true;
                     ring_ = (ring_ + 1) % acquire_sems_.size();
                     dev_.set_pending_acquire(sem);
+                    acquired_ = true;
+                    if (index_ >= handles_.size()) {
+                        needs_rebuild_ = true;
+                        return false;
+                    }
                     out.texture = handles_[index_];
                     out.index = index_;
                     return true;
@@ -170,13 +177,14 @@ namespace conduit::vk {
                 if (r == VK_TIMEOUT || r == VK_NOT_READY)
                     return false;
                 if (r == VK_ERROR_SURFACE_LOST_KHR) {
-                    surface_lost_ = true;
+                    surface_lost_ = needs_rebuild_ = true;
                     return false;
                 }
                 if (r != VK_ERROR_OUT_OF_DATE_KHR) {
                     dev_.report_error("vkAcquireNextImageKHR failed (" + std::to_string(r) + ")");
                     return false;
                 }
+                needs_rebuild_ = true;
                 if (!build(desc_.width, desc_.height))
                     return false;
             }
@@ -184,8 +192,9 @@ namespace conduit::vk {
         }
 
         void present() override {
-            if (!swapchain_)
+            if (!swapchain_ || !acquired_ || index_ >= render_done_.size())
                 return;
+            acquired_ = false;
             VkSemaphore done = render_done_[index_];
             dev_.submit_present(done);
             VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -209,13 +218,16 @@ namespace conduit::vk {
             desc_.width = width;
             desc_.height = height;
             if (!width || !height) {
+                needs_rebuild_ = true;
+                drain_acquire();
                 dev_.fn_.vkDeviceWaitIdle(dev_.device_);
                 destroy();
                 return false;
             }
+            if (!recover_surface())
+                return false;
             if (swapchain_ && same && !needs_rebuild_)
                 return true;
-            needs_rebuild_ = false;
             return build(width, height);
         }
 
@@ -234,6 +246,47 @@ namespace conduit::vk {
         bool is_hdr() const override { return hdr_active_; }
 
     private:
+        // A successful acquire signals a binary semaphore. If a frame is
+        // abandoned, drain that wait before destroying or reusing the chain.
+        void drain_acquire() {
+            if (!acquired_)
+                return;
+            acquired_ = false;
+            const VkSemaphore sem = dev_.pending_acquire_.exchange(VK_NULL_HANDLE);
+            if (sem != VK_NULL_HANDLE)
+                dev_.queue_submit(dev_.queues_[0], {}, {}, {}, sem, VK_NULL_HANDLE);
+        }
+
+        bool surface_result(VkResult result) {
+            if (result == VK_SUCCESS)
+                return true;
+            needs_rebuild_ = true;
+            if (result == VK_ERROR_SURFACE_LOST_KHR)
+                surface_lost_ = true;
+            return false;
+        }
+
+        bool recover_surface() {
+            if (surface_ && !surface_lost_)
+                return true;
+            needs_rebuild_ = true;
+            surface_lost_ = true;
+            drain_acquire();
+            dev_.fn_.vkDeviceWaitIdle(dev_.device_);
+            destroy();
+            if (surface_)
+                vkDestroySurfaceKHR(dev_.inst_->instance, surface_, nullptr);
+            surface_ = create_surface(dev_.inst_->instance, desc_.window);
+            if (!surface_)
+                return false;
+            VkBool32 supported = VK_FALSE;
+            if (vkGetPhysicalDeviceSurfaceSupportKHR(dev_.physical_, dev_.queues_[0].family, surface_,
+                                                      &supported) != VK_SUCCESS || !supported)
+                return false;
+            surface_lost_ = false;
+            return true;
+        }
+
         void destroy() {
             for (texture_handle h : handles_)
                 dev_.destroy_wrapped(h);
@@ -249,8 +302,11 @@ namespace conduit::vk {
         }
 
         bool build(uint32_t width, uint32_t height) {
+            needs_rebuild_ = true;
+            if (!width || !height || !recover_surface())
+                return false;
             VkSurfaceCapabilitiesKHR caps{};
-            if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(dev_.physical_, surface_, &caps) != VK_SUCCESS)
+            if (!surface_result(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(dev_.physical_, surface_, &caps)))
                 return false;
             VkExtent2D ext = caps.currentExtent;
             if (ext.width == 0xFFFFFFFFu) {
@@ -258,15 +314,20 @@ namespace conduit::vk {
                 ext.height = std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height);
             }
             if (!ext.width || !ext.height) {
+                drain_acquire();
                 dev_.fn_.vkDeviceWaitIdle(dev_.device_);
                 destroy();
                 return false;
             }
 
             uint32_t count = 0;
-            vkGetPhysicalDeviceSurfaceFormatsKHR(dev_.physical_, surface_, &count, nullptr);
+            if (!surface_result(vkGetPhysicalDeviceSurfaceFormatsKHR(dev_.physical_, surface_, &count, nullptr)) ||
+                !count)
+                return false;
             std::vector<VkSurfaceFormatKHR> formats(count);
-            vkGetPhysicalDeviceSurfaceFormatsKHR(dev_.physical_, surface_, &count, formats.data());
+            if (!surface_result(vkGetPhysicalDeviceSurfaceFormatsKHR(dev_.physical_, surface_, &count, formats.data())))
+                return false;
+            formats.resize(count);
             VkSurfaceFormatKHR chosen{};
             bool found = false;
             hdr_active_ = false;
@@ -292,9 +353,13 @@ namespace conduit::vk {
                 return false;
             }
 
-            vkGetPhysicalDeviceSurfacePresentModesKHR(dev_.physical_, surface_, &count, nullptr);
+            if (!surface_result(vkGetPhysicalDeviceSurfacePresentModesKHR(dev_.physical_, surface_, &count, nullptr)) ||
+                !count)
+                return false;
             std::vector<VkPresentModeKHR> modes(count);
-            vkGetPhysicalDeviceSurfacePresentModesKHR(dev_.physical_, surface_, &count, modes.data());
+            if (!surface_result(vkGetPhysicalDeviceSurfacePresentModesKHR(dev_.physical_, surface_, &count, modes.data())))
+                return false;
+            modes.resize(count);
             auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
             VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
             active_mode_ = present_mode::fifo;
@@ -340,7 +405,9 @@ namespace conduit::vk {
             ci.clipped = VK_TRUE;
             ci.oldSwapchain = swapchain_;
 
-            dev_.fn_.vkDeviceWaitIdle(dev_.device_);
+            drain_acquire();
+            if (dev_.fn_.vkDeviceWaitIdle(dev_.device_) != VK_SUCCESS)
+                return false;
             VkSwapchainKHR fresh = VK_NULL_HANDLE;
             const VkResult r = dev_.fn_.vkCreateSwapchainKHR(dev_.device_, &ci, nullptr, &fresh);
             for (texture_handle h : handles_)
@@ -352,15 +419,20 @@ namespace conduit::vk {
             if (swapchain_)
                 dev_.fn_.vkDestroySwapchainKHR(dev_.device_, swapchain_, nullptr);
             swapchain_ = VK_NULL_HANDLE;
-            if (r != VK_SUCCESS) {
-                dev_.report_error("vkCreateSwapchainKHR failed (" + std::to_string(r) + ")");
+            images_.clear();
+            if (!surface_result(r)) {
+                if (r != VK_ERROR_OUT_OF_DATE_KHR && r != VK_ERROR_SURFACE_LOST_KHR)
+                    dev_.report_error("vkCreateSwapchainKHR failed (" + std::to_string(r) + ")");
                 return false;
             }
             swapchain_ = fresh;
             extent_ = ext;
             rhi_format_ = from_vk(chosen.format);
 
-            vk_get_swapchain_images_khr(image_count);
+            if (!get_swapchain_images()) {
+                destroy();
+                return false;
+            }
             texture_desc td;
             td.format = rhi_format_;
             td.width = ext.width;
@@ -376,24 +448,41 @@ namespace conduit::vk {
             VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
             for (size_t i = 0; i < images_.size(); i++) {
                 VkSemaphore s = VK_NULL_HANDLE;
-                dev_.fn_.vkCreateSemaphore(dev_.device_, &si, nullptr, &s);
+                if (dev_.fn_.vkCreateSemaphore(dev_.device_, &si, nullptr, &s) != VK_SUCCESS) {
+                    destroy();
+                    return false;
+                }
                 render_done_.push_back(s);
             }
             // acquire semaphores outlive rebuilds; one spare so a pending wait never meets a reused semaphore
             while (acquire_sems_.size() < images_.size() + 1) {
                 VkSemaphore s = VK_NULL_HANDLE;
-                dev_.fn_.vkCreateSemaphore(dev_.device_, &si, nullptr, &s);
+                if (dev_.fn_.vkCreateSemaphore(dev_.device_, &si, nullptr, &s) != VK_SUCCESS) {
+                    destroy();
+                    return false;
+                }
                 acquire_sems_.push_back(s);
             }
             index_ = 0;
+            needs_rebuild_ = false;
             return true;
         }
 
-        void vk_get_swapchain_images_khr(uint32_t) {
-            uint32_t n = 0;
-            dev_.fn_.vkGetSwapchainImagesKHR(dev_.device_, swapchain_, &n, nullptr);
-            images_.resize(n);
-            dev_.fn_.vkGetSwapchainImagesKHR(dev_.device_, swapchain_, &n, images_.data());
+        bool get_swapchain_images() {
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                uint32_t n = 0;
+                if (dev_.fn_.vkGetSwapchainImagesKHR(dev_.device_, swapchain_, &n, nullptr) != VK_SUCCESS || !n)
+                    return false;
+                images_.resize(n);
+                const VkResult result = dev_.fn_.vkGetSwapchainImagesKHR(dev_.device_, swapchain_, &n, images_.data());
+                if (result == VK_INCOMPLETE)
+                    continue;
+                if (result != VK_SUCCESS || !n)
+                    return false;
+                images_.resize(n);
+                return true;
+            }
+            return false;
         }
 
         device& dev_;
@@ -406,6 +495,7 @@ namespace conduit::vk {
         bool hdr_active_ = false;
         bool needs_rebuild_ = false;
         bool surface_lost_ = false;
+        bool acquired_ = false;
         std::vector<VkImage> images_;
         std::vector<texture_handle> handles_;
         std::vector<VkSemaphore> render_done_;
