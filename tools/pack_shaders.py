@@ -137,30 +137,53 @@ def pack_str(text):
     return struct.pack('<H', len(raw)) + raw
 
 
+# A program limited to some targets says so in a line comment, for example
+# `// conduit:targets spirv,dxil`. It is built only for those of the requested
+# targets, and left out of the pack when none of them is requested.
+TARGETS_DIRECTIVE = re.compile(r'^[ \t]*//[ \t]*conduit:targets[ \t]+(\S+)[ \t]*$', re.M)
+
+
+def program_targets(program, source, targets):
+    found = TARGETS_DIRECTIVE.findall(source)
+    if not found:
+        return list(targets)
+    allowed = found[0].split(',')
+    if len(found) > 1 or not all(t in TARGETS for t in allowed):
+        raise RuntimeError(f'{program}: invalid conduit:targets directive')
+    return [t for t in targets if t in allowed]
+
+
 def build(slangc, dirs, programs, targets, cache, out, env, slots, variants=()):
     packer = Packer(slangc, dirs, cache, env)
     jobs = []
     plan = []
+    restricted = set()
     for program in programs:
         source = program.read_text(encoding='utf-8')
         stages = [s for s, (_, entry) in STAGES.items() if re.search(r'\b' + entry + r'\s*\(', source)]
         if not stages:
             raise RuntimeError(f'{program}: no vsMain/fsMain/csMain entry point')
-        plan.append((program, program.stem, stages, targets, ""))
+        selected = program_targets(program, source, targets)
+        if not selected:
+            restricted.add(program.stem)
+            continue
+        plan.append((program, program.stem, stages, selected, ""))
     # Keep original program IDs stable; append optional variants with only
     # the targets that support their additional capabilities.
-    by_name = {p.stem: (p, stages) for p, _, stages, _, _ in plan}
+    by_name = {p.stem: (p, stages, selected) for p, _, stages, selected, _ in plan}
     names = set(by_name)
     for base, suffix, define, allowed in variants:
         if base not in by_name:
+            if base in restricted:
+                continue
             raise ValueError(f"unknown variant source: {base}")
         name = base + suffix
         if name in names:
             raise ValueError(f"duplicate program variant: {name}")
         names.add(name)
-        selected = [t for t in targets if t in allowed]
+        program, stages, base_targets = by_name[base]
+        selected = [t for t in base_targets if t in allowed]
         if selected:
-            program, stages = by_name[base]
             plan.append((program, name, stages, selected, define))
     for program, _, stages, selected, define in plan:
         for stage in stages:

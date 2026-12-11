@@ -74,6 +74,29 @@ class Variants(unittest.TestCase):
             with self.assertRaises(ValueError):
                 packer.build("mock", [], sources, ["spirv"], None, output, {}, {}, [("missing", "_v", "X", ["spirv"])])
 
+    def test_target_directive(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(packer, "Packer", Compiler):
+            root = pathlib.Path(folder)
+            plain, native = root / "plain.slang", root / "native.slang"
+            plain.write_text("void csMain() {}")
+            native.write_text("// conduit:targets spirv,dxil\nvoid csMain() {}")
+            output = root / "shader.pack"
+            variant = packer.parse_variant("native:_v:V:spirv,wgsl")
+            packer.build("mock", [], [plain, native], ["spirv", "dxil", "wgsl"], None, output, {}, {}, [variant])
+            result = read_pack(output)
+            self.assertEqual(list(result), ["plain", "native", "native_v"])
+            self.assertEqual(set(result["plain"][2]), {0, 1, 4})
+            self.assertEqual(set(result["native"][2]), {0, 1})
+            self.assertEqual(set(result["native_v"][2]), {0})
+            # No requested target is allowed: the program and its variants are left out.
+            packer.build("mock", [], [plain, native], ["wgsl"], None, output, {}, {}, [variant])
+            self.assertEqual(list(read_pack(output)), ["plain"])
+            for bad in ("// conduit:targets spirv,bogus\nvoid csMain() {}",
+                        "// conduit:targets spirv\n// conduit:targets dxil\nvoid csMain() {}"):
+                native.write_text(bad)
+                with self.assertRaises(RuntimeError):
+                    packer.build("mock", [], [native], ["spirv"], None, output, {}, {}, [])
+
     def test_invalid_cli(self):
         for value in ("a:b:c", "a:b:c:bogus", "a:b:BAD-D:spirv"):
             with self.assertRaises(Exception): packer.parse_variant(value)
