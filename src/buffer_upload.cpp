@@ -18,6 +18,8 @@ namespace conduit {
         // Contiguous ranges from the same staging allocation collapse to one copy command.
         if (!copies_.empty()) {
             auto& last = copies_.back();
+            if (input.dst.value < last.dst.value || (input.dst == last.dst && input.dst_offset < last.dst_offset))
+                sorted_ = false;
             if (last.dst == input.dst && last.src == input.src && last.after == input.after &&
                 last.dst_offset + last.bytes == input.dst_offset && last.src_offset + last.bytes == input.src_offset) {
                 last.bytes += input.bytes;
@@ -32,6 +34,7 @@ namespace conduit {
         if (pending_)
             return;
         copies_.clear();
+        sorted_ = true;
         before_.clear();
         after_.clear();
         order_.clear();
@@ -52,7 +55,7 @@ namespace conduit {
         const auto less = [](const buffer_upload& x, const buffer_upload& y) {
             return x.dst.value < y.dst.value || (x.dst == y.dst && x.dst_offset < y.dst_offset);
         };
-        const bool ordered = std::is_sorted(copies_.begin(), copies_.end(), less);
+        const bool ordered = sorted_;
         if (!ordered) {
             order_.resize(copies_.size());
             std::iota(order_.begin(), order_.end(), size_t{0});

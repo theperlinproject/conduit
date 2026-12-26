@@ -35,18 +35,6 @@ namespace conduit {
             }
         };
 
-        uint8_t stage_id(shader_stage stage) {
-            switch (stage) {
-            case shader_stage::vertex:
-                return 0;
-            case shader_stage::fragment:
-                return 1;
-            case shader_stage::compute:
-                return 2;
-            default:
-                return UINT8_MAX;
-            }
-        }
     }
 
     bool shader_library::load(std::span<const uint8_t> pack, std::string* error) {
@@ -75,6 +63,9 @@ namespace conduit {
         const std::span<const uint8_t> area = pack.subspan(header.at + index_bytes);
         slots_.clear();
         const uint16_t slot_count = r.read<uint16_t>();
+        if (slot_count > index_bytes / 4)
+            return fail("truncated texture table");
+        slots_.reserve(slot_count);
         for (uint16_t i = 0; i < slot_count && r.ok; i++) {
             texture_slot slot;
             slot.name = r.string();
@@ -87,11 +78,19 @@ namespace conduit {
         const uint32_t count = r.read<uint32_t>();
         programs_.clear();
         blobs_.clear();
+        if (!r.ok || count > (index_bytes - r.at) / 9)
+            return fail("truncated program table");
+        programs_.reserve(count);
+        blobs_.reserve(count);
         for (uint32_t p = 0; p < count && r.ok; p++) {
             program_info info;
             info.name = r.string();
             info.uniform_bytes = r.read<uint32_t>();
             const uint16_t uniform_count = r.read<uint16_t>();
+            // The shortest uniform record has a two-byte name length and ten bytes of metadata.
+            if (!r.ok || uniform_count > (r.bytes.size() - r.at) / 12)
+                return fail("truncated uniform table");
+            info.uniforms.reserve(uniform_count);
             for (uint16_t u = 0; u < uniform_count && r.ok; u++) {
                 uniform_member m;
                 m.name = r.string();
@@ -100,20 +99,25 @@ namespace conduit {
                 m.elements = r.read<uint16_t>();
                 info.uniforms.push_back(std::move(m));
             }
-            std::vector<blob> list;
+            stage_table list{};
+            std::array<bool, 3 * targets> seen{};
             const uint8_t stage_count = r.read<uint8_t>();
             for (uint8_t s = 0; s < stage_count && r.ok; s++) {
                 const uint8_t stage = r.read<uint8_t>();
                 const uint8_t target_count = r.read<uint8_t>();
                 for (uint8_t t = 0; t < target_count && r.ok; t++) {
                     blob b;
-                    b.stage = stage;
-                    b.target = r.read<uint8_t>();
+                    const uint8_t target = r.read<uint8_t>();
                     b.offset = r.read<uint32_t>();
                     b.bytes = r.read<uint32_t>();
                     if (static_cast<uint64_t>(b.offset) + b.bytes > area.size())
                         return fail("shader blob outside the pack");
-                    list.push_back(b);
+                    if (stage < 3 && target < targets) {
+                        const size_t slot = stage * targets + target;
+                        if (!seen[slot])
+                            list[slot] = b;
+                        seen[slot] = true;
+                    }
                 }
             }
             programs_.push_back(std::move(info));
@@ -141,20 +145,6 @@ namespace conduit {
     const program_info* shader_library::find(std::string_view name) const {
         const auto it = program_index_.find(name);
         return it == program_index_.end() ? nullptr : &programs_[it->second];
-    }
-
-    std::span<const uint8_t> shader_library::code(const program_info& program, shader_stage stage,
-                                                  shader_target target) const {
-        const size_t index = static_cast<size_t>(&program - programs_.data());
-        if (index >= programs_.size())
-            return {};
-        const uint8_t id = stage_id(stage);
-        if (id == UINT8_MAX)
-            return {};
-        for (const blob& b : blobs_[index])
-            if (b.stage == id && b.target == static_cast<uint8_t>(target))
-                return data_.subspan(b.offset, b.bytes);
-        return {};
     }
 
     shader_target shader_library::target_for(conduit::api api) {

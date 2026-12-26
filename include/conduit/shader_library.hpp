@@ -1,6 +1,7 @@
 #pragma once
 #include <conduit/types.hpp>
 
+#include <array>
 #include <span>
 #include <string>
 #include <string_view>
@@ -46,7 +47,23 @@ namespace conduit {
         const std::vector<texture_slot>& texture_slots() const { return slots_; }
         const texture_slot* find_texture(std::string_view name) const;
         const program_info* find(std::string_view name) const;
-        std::span<const uint8_t> code(const program_info& program, shader_stage stage, shader_target target) const;
+        std::span<const uint8_t> code(const program_info& program, shader_stage stage, shader_target target) const {
+            const auto offset = reinterpret_cast<uintptr_t>(&program) -
+                                reinterpret_cast<uintptr_t>(programs_.data());
+            const auto t = static_cast<size_t>(target);
+            if (offset >= programs_.size() * sizeof(program_info) || offset % sizeof(program_info) ||
+                t >= targets)
+                return {};
+            size_t row;
+            switch (stage) {
+            case shader_stage::vertex: row = 0; break;
+            case shader_stage::fragment: row = targets; break;
+            case shader_stage::compute: row = 2 * targets; break;
+            default: return {};
+            }
+            const auto& b = blobs_[offset / sizeof(program_info)][row + t];
+            return b.bytes ? data_.subspan(b.offset, b.bytes) : std::span<const uint8_t>{};
+        }
 
         static shader_target target_for(api api);
         static shader_format format_for(shader_target target);
@@ -54,8 +71,6 @@ namespace conduit {
 
     private:
         struct blob {
-            uint8_t stage = 0;
-            uint8_t target = 0;
             uint32_t offset = 0;
             uint32_t bytes = 0;
         };
@@ -68,6 +83,8 @@ namespace conduit {
         std::span<const uint8_t> data_;
         std::vector<program_info> programs_;
         std::vector<texture_slot> slots_;
-        std::vector<std::vector<blob>> blobs_;
+        static constexpr size_t targets = static_cast<size_t>(shader_target::count);
+        using stage_table = std::array<blob, 3 * targets>;
+        std::vector<stage_table> blobs_;
     };
 }

@@ -109,7 +109,7 @@ namespace conduit {
         size_t recorded_copies_ = 0;
         fence_op completion_{};
         device* owner_ = nullptr;
-        bool pending_ = false, dedicated_ = false;
+        bool pending_ = false, dedicated_ = false, sorted_ = true;
     };
 
     // A two-timeline frame dependency chain. Each timeline has one producer.

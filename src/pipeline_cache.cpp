@@ -51,21 +51,26 @@ namespace conduit {
         const size_t header = cache_magic.size() + 24;
         if (end < 0 || static_cast<uint64_t>(end) > max_cache || static_cast<uint64_t>(end) < header)
             return {};
-        std::vector<uint8_t> data(static_cast<size_t>(end));
+        // Read and validate the small identity before allocating the driver payload.
+        // Return the original allocation even for a 128 MiB cache.
+        std::array<uint8_t, cache_magic.size() + 24> prefix{};
         in.seekg(0);
-        if (!in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size())) ||
-            !std::equal(cache_magic.begin(), cache_magic.end(), data.begin()))
+        if (!in.read(reinterpret_cast<char*>(prefix.data()), prefix.size()) ||
+            !std::equal(cache_magic.begin(), cache_magic.end(), prefix.begin()))
             return {};
-        const uint8_t* p = data.data() + cache_magic.size();
+        const uint8_t* p = prefix.data() + cache_magic.size();
         const uint64_t id_size = read_u64(p), payload_size = read_u64(p + 8), checksum = read_u64(p + 16);
-        if (id_size != identity.size() || id_size > data.size() - header ||
-            payload_size != data.size() - header - id_size ||
-            !std::equal(identity.begin(), identity.end(), data.begin() + header))
+        const auto remaining = static_cast<size_t>(end) - header;
+        if (id_size != identity.size() || id_size > remaining || payload_size != remaining - id_size)
             return {};
-        const auto payload = std::span(data).subspan(header + static_cast<size_t>(id_size));
-        if (digest(payload) != checksum)
+        std::vector<uint8_t> stored(identity.size());
+        if (!in.read(reinterpret_cast<char*>(stored.data()), stored.size()) || stored != identity)
             return {};
-        return {payload.begin(), payload.end()};
+        std::vector<uint8_t> payload(static_cast<size_t>(payload_size));
+        if (payload.empty() || !in.read(reinterpret_cast<char*>(payload.data()), payload.size()) ||
+            digest(payload) != checksum)
+            return {};
+        return payload;
     }
 
     bool save_pipeline_cache_blob(const std::filesystem::path& path, const adapter_info& adapter,
