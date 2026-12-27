@@ -49,6 +49,7 @@ namespace conduit::gles {
         bool needs_s3tc = false, needs_bptc = false, needs_norm16 = false;
     };
     const format_gl& format_of(format f);
+    bool supports_vertex_format(format value);
 
     struct buffer {
         GLuint gl = 0;

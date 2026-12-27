@@ -167,6 +167,11 @@ namespace conduit::gles {
         }
     }
 
+    bool supports_vertex_format(format value) {
+        vertex_attribute_gl attribute;
+        return vertex_format(value, attribute);
+    }
+
     bind_layout_handle device::create_bind_layout(const bind_layout_desc& desc) {
         bind_layout l;
         l.entries.assign(desc.entries.begin(), desc.entries.end());

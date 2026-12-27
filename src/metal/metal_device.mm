@@ -163,10 +163,14 @@ namespace conduit::metal {
 
         for (uint32_t i = 1; i < static_cast<uint32_t>(format::count); i++) {
             const format fmt = static_cast<format>(i);
-            if (to_pixel_format(fmt) == MTLPixelFormatInvalid)
+            format_use use = to_vertex_format(fmt) != MTLVertexFormatInvalid ? format_use::vertex
+                                                                            : format_use::none;
+            if (to_pixel_format(fmt) == MTLPixelFormatInvalid) {
+                caps_.formats[i] = use;
                 continue;
+            }
             const format_info& info = get_format_info(fmt);
-            format_use use = format_use::sampled;
+            use = use | format_use::sampled;
             if (info.compressed) {
                 if (bc)
                     use = use | format_use::sampled_linear;
@@ -681,6 +685,18 @@ namespace conduit::metal {
     void device::wait_for_compiles() {
         if (compile_group_)
             dispatch_group_wait(compile_group_, DISPATCH_TIME_FOREVER);
+    }
+
+    pipeline_status device::get_pipeline_status(pipeline_handle h) const {
+        const auto* p = pipelines_.get(h);
+        if (!p)
+            return pipeline_status::invalid;
+        if (!p->build)
+            return (p->render || p->comp) ? pipeline_status::ready : pipeline_status::failed;
+        const int state = p->build->state.load(std::memory_order_acquire);
+        if (state == 0)
+            return pipeline_status::pending;
+        return state > 0 ? pipeline_status::ready : pipeline_status::failed;
     }
 
     pipeline_handle device::create_graphics_pipeline(const graphics_pipeline_desc& desc) {

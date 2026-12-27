@@ -68,7 +68,7 @@ namespace conduit::metal {
                 id<MTLTexture> texture = nil;
 #if TARGET_OS_OSX
                 if (use_mailbox())
-                    texture = mailbox_.acquire(layer_, width_, height_, desc_.on_presented);
+                    texture = mailbox_.acquire(layer_, device_.queue(), width_, height_, desc_.on_presented);
 #endif
                 if (!texture) {
                     drawable_ = [layer_ nextDrawable];
@@ -101,7 +101,7 @@ namespace conduit::metal {
                 device_.set_surface_texture(handle_, nil);
 #if TARGET_OS_OSX
                 if (use_mailbox())
-                    mailbox_.submitted(layer_, device_.queue());
+                    mailbox_.submitted(layer_);
 #endif
             }
 

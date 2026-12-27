@@ -21,8 +21,9 @@ namespace conduit::metal {
             std::mutex mutex;
             dispatch_queue_t presenter = dispatch_queue_create("conduit.metal.present", DISPATCH_QUEUE_SERIAL);
             presentation_callback callback = nullptr;
+            id<MTLCommandQueue> renderer = nil;
             id<MTLCommandQueue> copies = nil;
-            // The renderer signals each frame's number here; its copy waits for it.
+            // Each selected frame signals its number on the renderer's queue.
             id<MTLEvent> rendered = nil;
             uint64_t frame = 0;
             id<CAMetalDrawable> ready = nil;
@@ -51,7 +52,8 @@ namespace conduit::metal {
                           slot->fetching = false;
                           return;
                       }
-                      copy(slot, slot->pending, slot->pending_frame, drawable);
+                      if (!copy(slot, slot->pending, slot->pending_frame, drawable))
+                          [slot->spares addObject:slot->pending];
                       slot->pending = nil;
                   }
               }
@@ -75,15 +77,25 @@ namespace conduit::metal {
         }
 
         // Call with the slot locked. The source is reused once the copy has read it.
-        static void copy(const std::shared_ptr<state_t>& slot, id<MTLTexture> source, uint64_t frame,
+        static bool copy(const std::shared_ptr<state_t>& slot, id<MTLTexture> source, uint64_t frame,
                          id<CAMetalDrawable> drawable) {
             id<MTLTexture> target = drawable.texture;
             if (source.width != target.width || source.height != target.height ||
                 source.pixelFormat != target.pixelFormat)
-                return;
+                return false;
+
+            // The frame is already committed to the renderer. The slot lock keeps its
+            // source out of the spare pool until the copy takes ownership.
+            id<MTLCommandBuffer> done = [slot->renderer commandBuffer];
+            if (!done)
+                return false;
             id<MTLCommandBuffer> cb = [slot->copies commandBuffer];
+            if (!cb)
+                return false;
             [cb encodeWaitForEvent:slot->rendered value:frame];
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            if (!blit)
+                return false;
             const MTLOrigin origin = MTLOriginMake(0, 0, 0);
             [blit copyFromTexture:source
                       sourceSlice:0
@@ -103,7 +115,11 @@ namespace conduit::metal {
             }];
             track(drawable, slot->callback);
             schedule(slot, cb, drawable);
+
+            [done encodeSignalEvent:slot->rendered value:frame];
+            [done commit];
             [cb commit];
+            return true;
         }
 
     public:
@@ -139,14 +155,15 @@ namespace conduit::metal {
         // Returns the offscreen target for the next frame. Without one, the caller waits for
         // `drawable` itself: on the first frame, and after a timed-out acquisition so that a
         // hidden window cannot cause a spin.
-        id<MTLTexture> acquire(CAMetalLayer* layer, NSUInteger width, NSUInteger height,
+        id<MTLTexture> acquire(CAMetalLayer* layer, id<MTLCommandQueue> renderer, NSUInteger width, NSUInteger height,
                                presentation_callback callback) {
             if (!state) {
                 state = std::make_shared<state_t>();
                 state->callback = callback;
+                state->renderer = renderer;
                 state->copies = copies ? copies : [layer.device newCommandQueue];
                 state->rendered = [layer.device newEvent];
-                if (!state->copies || !state->rendered) {
+                if (!state->renderer || !state->copies || !state->rendered) {
                     reset();
                     return nil;
                 }
@@ -177,21 +194,19 @@ namespace conduit::metal {
             return rendering;
         }
 
-        // Call after the frame is committed to `queue`.
-        void submitted(CAMetalLayer* layer, id<MTLCommandQueue> queue) {
+        // Call after the frame is committed to the renderer's queue.
+        void submitted(CAMetalLayer* layer) {
             if (!state)
                 return;
             std::lock_guard lock(state->mutex);
             if (rendering) {
                 const uint64_t frame = ++state->frame;
-                id<MTLCommandBuffer> done = [queue commandBuffer];
-                [done encodeSignalEvent:state->rendered value:frame];
-                [done commit];
                 if (state->ready) {
-                    copy(state, rendering, frame, state->ready);
+                    if (!copy(state, rendering, frame, state->ready))
+                        [state->spares addObject:rendering];
                     state->ready = nil;
                 } else {
-                    // The skipped frame's target is only ever written by `queue`, in order.
+                    // The skipped frame's target is only ever written on the renderer's queue, in order.
                     if (state->pending)
                         [state->spares addObject:state->pending];
                     state->pending = rendering;

@@ -319,11 +319,14 @@ namespace conduit::gles {
 
         for (size_t i = 1; i < static_cast<size_t>(format::count); i++) {
             const format fmt = static_cast<format>(i);
-            if (!format_supported(fmt))
+            format_use use = supports_vertex_format(fmt) ? format_use::vertex : format_use::none;
+            if (!format_supported(fmt)) {
+                caps_.formats[i] = use;
                 continue;
+            }
             const format_info& info = get_format_info(fmt);
             const format_gl& g = format_of(fmt);
-            format_use use = format_use::sampled;
+            use = use | format_use::sampled;
             const bool wide_float =
                 info.floating && info.bytes_per_block / std::max<uint8_t>(info.channels, 1) == 4 && !info.depth;
             if (!g.integer && !info.depth && !info.compressed && (!wide_float || features_.float_linear))

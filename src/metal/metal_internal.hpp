@@ -370,6 +370,7 @@ namespace conduit::metal {
         bind_group_handle create_bind_group(const bind_group_desc& desc) override;
         pipeline_layout_handle create_pipeline_layout(const pipeline_layout_desc& desc) override;
         pipeline_handle create_graphics_pipeline(const graphics_pipeline_desc& desc) override;
+        pipeline_status get_pipeline_status(pipeline_handle h) const override;
         pipeline_handle create_compute_pipeline(const compute_pipeline_desc& desc) override;
         query_set_handle create_query_set(const query_set_desc& desc) override;
         void calibrate_timestamps();
