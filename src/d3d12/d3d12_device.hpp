@@ -31,6 +31,7 @@
 #include "D3D12MemAlloc.h"
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <atomic>
@@ -135,6 +136,9 @@ namespace conduit::d3d12 {
     };
 
     struct view_set {
+        // Published after descriptor creation. Moves occur only outside command recording.
+        alignas(std::atomic_ref<SIZE_T>::required_alignment) SIZE_T base_rtv = 0;
+        alignas(std::atomic_ref<SIZE_T>::required_alignment) SIZE_T base_dsv = 0;
         std::unordered_map<uint64_t, uint32_t> rtv;
         std::unordered_map<uint64_t, uint32_t> dsv;
     };
@@ -322,6 +326,7 @@ namespace conduit::d3d12 {
     private:
         bool record_mips(texture_handle texture, state initial, state final);
         void flush_bindings();
+        void flush_draw_bindings();
         void fail(const std::string& message);
         void transition(ID3D12Resource* resource, UINT subresource, D3D12_RESOURCE_STATES before,
                         D3D12_RESOURCE_STATES after);
@@ -397,6 +402,7 @@ namespace conduit::d3d12 {
         uint32_t vertex_dirty_ = 0;
         bool have_index_ = false;
         D3D12_INDEX_BUFFER_VIEW index_view_{};
+        uint32_t index_capacity_ = 0;
         // Handles and offsets of the last vertex / index bindings, for the redundant-binding fast path.
         std::array<buffer_handle, max_vertex_streams> vhandles_{};
         std::array<uint64_t, max_vertex_streams> vhandle_offsets_{}, vepochs_{};

@@ -636,15 +636,19 @@ namespace conduit::d3d12 {
         pipeline_pending_ = false;
         const bool switched_point = pipeline_.compute != p->compute;
         pipeline_.pso = pso;
-        pipeline_.root = p->root_signature.get();
+        if (pipeline_.root != p->root_signature.get()) {
+            pipeline_.root = p->root_signature.get();
+            pipeline_.params = p->params;
+        }
         pipeline_.graph = p->graph.get();
         pipeline_.compute = p->compute;
         pipeline_.topology = p->topology;
         pipeline_.strides = p->strides;
-        pipeline_.params = p->params;
-        pipeline_.program = p->program;
-        pipeline_.backing_range = p->backing_range;
-        pipeline_.backing_ready = p->backing_ready.get();
+        if (pipeline_.graph) {
+            pipeline_.program = p->program;
+            pipeline_.backing_range = p->backing_range;
+            pipeline_.backing_ready = p->backing_ready.get();
+        }
         have_pipeline_ = true;
         pipeline_handle_ = handle;
         if (!invalid_ && pso && native_bindings_.update_pipeline(pso))
@@ -676,9 +680,11 @@ namespace conduit::d3d12 {
         }
         // the stride lives in the vertex buffer view: only slots whose stride changed have to be sent again
         if (!p->compute)
-            for (uint32_t i = 0; i < max_vertex_streams; i++)
-                if ((vertex_mask_ & (1u << i)) && vbuffers_[i].StrideInBytes != p->strides[i])
+            for (uint32_t slots = vertex_mask_ & ~vertex_dirty_; slots; slots &= slots - 1) {
+                const auto i = static_cast<uint32_t>(std::countr_zero(slots));
+                if (vbuffers_[i].StrideInBytes != p->strides[i])
                     vertex_dirty_ |= 1u << i;
+            }
         counters_.pipeline_binds++;
     }
 
@@ -801,6 +807,7 @@ namespace conduit::d3d12 {
             next.SizeInBytes == index_view_.SizeInBytes && next.Format == index_view_.Format)
             return;
         index_view_ = next;
+        index_capacity_ = next.SizeInBytes >> (type == index_type::u16 ? 1 : 2);
         have_index_ = true;
         list_->IASetIndexBuffer(&index_view_);
     }
@@ -961,6 +968,13 @@ namespace conduit::d3d12 {
         }
     }
 
+    inline void cmd_list::flush_draw_bindings() {
+        // Consecutive terrain ranges share all root and IA state. Validation must
+        // still observe resource transitions even when no bindings changed.
+        if (dirty_sets_ || vertex_dirty_ || push_dirty_ || invalid_ || device_.use_validator_)
+            flush_bindings();
+    }
+
     void cmd_list::draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
                         uint32_t first_instance) {
         if (pipeline_pending_ || !vertex_count || !instance_count)
@@ -969,7 +983,7 @@ namespace conduit::d3d12 {
             fail("Draw without a graphics pipeline or outside a rendering pass");
             return;
         }
-        flush_bindings();
+        flush_draw_bindings();
         list_->DrawInstanced(vertex_count, instance_count, first_vertex, first_instance);
         counters_.draws++;
     }
@@ -982,12 +996,11 @@ namespace conduit::d3d12 {
             fail("DrawIndexed without a graphics pipeline, index buffer or rendering pass");
             return;
         }
-        const uint32_t element_size = index_view_.Format == DXGI_FORMAT_R16_UINT ? 2u : 4u;
-        if (!detail::valid_native_indexed_range(index_view_.SizeInBytes, element_size, first_index, index_count)) {
+        if (static_cast<uint64_t>(first_index) + index_count > index_capacity_) {
             fail("DrawIndexed: index range exceeds the bound view");
             return;
         }
-        flush_bindings();
+        flush_draw_bindings();
         list_->DrawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
         counters_.draws++;
     }
@@ -1011,7 +1024,7 @@ namespace conduit::d3d12 {
             fail("DrawIndexedIndirect: command signature creation failed");
             return;
         }
-        flush_bindings();
+        flush_draw_bindings();
         list_->ExecuteIndirect(sig, max_draws, a->resource.get(), offset, nullptr, 0);
         counters_.draws += max_draws;
         counters_.indirect++;
@@ -1045,7 +1058,7 @@ namespace conduit::d3d12 {
             fail("DrawIndexedIndirectCount: command signature creation failed");
             return;
         }
-        flush_bindings();
+        flush_draw_bindings();
         list_->ExecuteIndirect(sig, max_draws, a->resource.get(), offset, c->resource.get(), count_offset);
         counters_.indirect++;
     }

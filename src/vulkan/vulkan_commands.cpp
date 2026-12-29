@@ -58,7 +58,7 @@ namespace conduit::vk {
         color_count_ = 0;
         depth_format_ = format::unknown;
         have_index_ = false;
-        index_bytes_ = 0;
+        index_capacity_ = 0;
         vertex_mask_ = vertex_dirty_ = 0;
         invalid_ = false;
         have_viewport_ = have_scissor_ = false;
@@ -649,12 +649,8 @@ namespace conduit::vk {
         set_scissor({0, 0, target_width_, target_height_});
         // pipelines are only valid inside the pass they were bound in on some drivers: force a rebind
         have_pipeline_ = false;
-        dirty_sets_ = 0;
-        for (uint32_t i = 0; i < max_bind_groups; i++)
-            if (groups_[i])
-                dirty_sets_ |= 1u << i;
-        sent_push_.reset();
-        push_dirty_ = push_used_ != 0;
+        // Keep descriptor sets and push constants across rendering boundaries. The
+        // next pipeline bind checks layout and bind point before reusing either.
     }
 
     void cmd_list::end_rendering() {
@@ -691,7 +687,7 @@ namespace conduit::vk {
             return;
         }
         pipeline_pending_ = false;
-        if (!have_pipeline_ || pipeline_.layout != p->layout || pipeline_.bind_point != p->bind_point) {
+        if (pipeline_.layout != p->layout || pipeline_.bind_point != p->bind_point) {
             for (uint32_t i = 0; i < max_bind_groups; i++)
                 if (groups_[i])
                     dirty_sets_ |= 1u << i;
@@ -707,18 +703,14 @@ namespace conduit::vk {
         }
         pipeline_.pipeline = native;
         pipeline_.bind_point = p->bind_point;
-        pipeline_.layout_handle = p->layout_handle;
         pipeline_.layout = p->layout;
         pipeline_.push_stages = p->push_stages;
         pipeline_.push_bytes = p->push_bytes;
-        pipeline_.color_count = p->color_count;
-        pipeline_.color_formats = p->color_formats;
-        pipeline_.depth_format = p->depth_format;
-        pipeline_.stream_count = p->stream_count;
         pipeline_.compute = p->compute;
         pipeline_handle_ = handle;
         have_pipeline_ = true;
-        device_.fn_.vkCmdBindPipeline(cmd_, p->bind_point, native);
+        if (!invalid_)
+            device_.fn_.vkCmdBindPipeline(cmd_, p->bind_point, native);
         counters_.pipeline_binds++;
     }
 
@@ -820,7 +812,7 @@ namespace conduit::vk {
         const uint32_t element_size = type == index_type::u16 ? 2u : 4u;
         if (!b || !detail::valid_buffer_binding(b->desc, offset, buffer_usage::index, element_size)) {
             have_index_ = false;
-            index_bytes_ = 0;
+            index_capacity_ = 0;
             fail("SetIndexBuffer: invalid buffer or offset");
             return;
         }
@@ -836,7 +828,7 @@ namespace conduit::vk {
         ioffset_ = offset;
         itype_ = kind;
         have_index_ = true;
-        index_bytes_ = b->desc.size - offset;
+        index_capacity_ = (b->desc.size - offset) >> (kind == VK_INDEX_TYPE_UINT16 ? 1 : 2);
         device_.fn_.vkCmdBindIndexBuffer(cmd_, ibuffer_, offset, itype_);
     }
 
@@ -917,6 +909,11 @@ namespace conduit::vk {
         }
     }
 
+    inline void cmd_list::flush_draw_bindings() {
+        if (vertex_dirty_ || dirty_sets_ || push_dirty_ || invalid_)
+            flush_bindings();
+    }
+
     void cmd_list::draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
                         uint32_t first_instance) {
         if (!vertex_count || !instance_count || pipeline_pending_)
@@ -925,7 +922,7 @@ namespace conduit::vk {
             fail("Draw without a pipeline or outside a rendering pass");
             return;
         }
-        flush_bindings();
+        flush_draw_bindings();
         device_.fn_.vkCmdDraw(cmd_, vertex_count, instance_count, first_vertex, first_instance);
         counters_.draws++;
     }
@@ -938,12 +935,11 @@ namespace conduit::vk {
             fail("DrawIndexed without a pipeline, index buffer or rendering pass");
             return;
         }
-        if (!detail::valid_native_indexed_range(index_bytes_, itype_ == VK_INDEX_TYPE_UINT16 ? 2u : 4u, first_index,
-                                                index_count)) {
+        if (static_cast<uint64_t>(first_index) + index_count > index_capacity_) {
             fail("DrawIndexed: index range exceeds buffer");
             return;
         }
-        flush_bindings();
+        flush_draw_bindings();
         device_.fn_.vkCmdDrawIndexed(cmd_, index_count, instance_count, first_index, vertex_offset, first_instance);
         counters_.draws++;
     }
@@ -962,7 +958,7 @@ namespace conduit::vk {
         }
         if (device_.use_validator_)
             device_.validator_.expect_buffer(args, state::indirect_argument, "DrawIndexedIndirect args");
-        flush_bindings();
+        flush_draw_bindings();
         // Respect the actual hardware limit, including devices that only support one indirect draw.
         const uint32_t limit = device_.caps_.features.multi_draw_indirect
                                    ? std::max(1u, device_.caps_.limits.max_indirect_draw_count)
@@ -1008,7 +1004,7 @@ namespace conduit::vk {
             device_.validator_.expect_buffer(args, state::indirect_argument, "DrawIndexedIndirectCount args");
             device_.validator_.expect_buffer(count_buffer, state::indirect_argument, "DrawIndexedIndirectCount count");
         }
-        flush_bindings();
+        flush_draw_bindings();
         device_.fn_.vkCmdDrawIndexedIndirectCount(cmd_, a->buffer, offset, c->buffer, count_offset, max_draws, stride);
         counters_.indirect++;
     }

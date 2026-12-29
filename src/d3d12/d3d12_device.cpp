@@ -335,6 +335,17 @@ namespace conduit::d3d12 {
 
     D3D12_CPU_DESCRIPTOR_HANDLE device::render_view(texture_rec& tex, uint32_t mip, uint32_t layer, bool depth,
                                                     bool read_only) {
+        // The writable base view is immutable for the lifetime of this texture. Parallel
+        // pass recorders only need the shared pool lock on first use and for subresources.
+        if (!mip && !layer && !read_only) {
+            std::atomic_ref<SIZE_T> cached(depth ? tex.views.base_dsv : tex.views.base_rtv);
+            if (const auto ptr = cached.load(std::memory_order_acquire))
+                return {ptr};
+            std::lock_guard lock(view_mutex_);
+            const auto view = render_view_locked(tex, mip, layer, depth, false);
+            cached.store(view.ptr, std::memory_order_release);
+            return view;
+        }
         std::lock_guard lock(view_mutex_);
         return render_view_locked(tex, mip, layer, depth, read_only);
     }

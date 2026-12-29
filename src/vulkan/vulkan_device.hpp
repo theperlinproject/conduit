@@ -263,6 +263,7 @@ namespace conduit::vk {
                              uint32_t blit_levels);
         bool record_mips(texture_handle texture, state initial, state final);
         void flush_bindings();
+        void flush_draw_bindings();
         void fail(const std::string& message);
 
         device& device_;
@@ -317,7 +318,7 @@ namespace conduit::vk {
         std::array<uint64_t, max_vertex_streams> vepochs_{};
         uint64_t iepoch_ = 0;
         VkDeviceSize ioffset_ = 0;
-        uint64_t index_bytes_ = 0;
+        uint64_t index_capacity_ = 0;
         VkIndexType itype_ = VK_INDEX_TYPE_UINT32;
         uint32_t stencil_ref_ = 0;
         bool have_stencil_ref_ = false;
