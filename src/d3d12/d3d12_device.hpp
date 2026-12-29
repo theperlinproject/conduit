@@ -521,7 +521,7 @@ namespace conduit::d3d12 {
         ID3D12CommandSignature* signature(bool dispatch, uint32_t stride);
         void retire(std::function<void()> fn);
         void report_error(const std::string& message);
-        queue_serials completed();
+        queue_serials completed(const queue_serials* submitted = nullptr);
         void check_removed(HRESULT hr, const char* what);
         void report_removal_details();
         bool removal_reported_ = false;
@@ -648,6 +648,8 @@ namespace conduit::d3d12 {
         uint64_t frame_ = 0;
         uint32_t slot_ = 0;
         std::vector<queue_serials> slot_serials_;
+        // Lower bounds proved on the frame thread for this device's monotonic queues.
+        queue_serials frame_completed_{};
         winrt::com_ptr<ID3D12InfoQueue> info_queue_;
     };
 

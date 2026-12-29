@@ -1513,14 +1513,25 @@ namespace conduit::d3d12 {
             f->fence->Signal(value);
     }
 
-    queue_serials device::completed() {
+    queue_serials device::completed(const queue_serials* submitted) {
         queue_serials out{};
         for (size_t i = 0; i < queue_count; i++) {
             if (!queues_[i].fence) {
                 out[i] = ~0ull;
                 continue;
             }
+            // Frame retirement sees the same queue timelines as slot reuse.
+            // A fully drained lane cannot have a new completion to report.
+            const auto known = frame_completed_[i];
+            // At frame end the seal already captured every serial needed by this batch.
+            const auto serial = submitted ? (*submitted)[i] : queues_[i].serial.load(std::memory_order_relaxed);
+            if (serial <= known) {
+                out[i] = known;
+                continue;
+            }
             out[i] = queues_[i].fence->GetCompletedValue();
+            if (out[i] != ~0ull && out[i] > known)
+                frame_completed_[i] = out[i];
         }
         return out;
     }
@@ -1671,10 +1682,15 @@ namespace conduit::d3d12 {
         if (in_frame_ || lost())
             return false;
         const auto next = static_cast<uint32_t>((frame_ + 1) % options_.frames_in_flight);
-        const auto done = completed();
-        for (size_t i = 0; i < queue_count; ++i)
-            if (done[i] < slot_serials_[next][i])
+        for (size_t i = 0; i < queue_count; ++i) {
+            const auto need = slot_serials_[next][i];
+            if (need <= frame_completed_[i])
+                continue;
+            const uint64_t done = queues_[i].fence ? queues_[i].fence->GetCompletedValue() : 0;
+            if (done < need || done == ~0ull)
                 return false;
+            frame_completed_[i] = done;
+        }
         return true;
     }
 
@@ -1690,13 +1706,15 @@ namespace conduit::d3d12 {
         in_frame_ = true;
         const queue_serials& need = slot_serials_[slot_];
         for (size_t i = 0; i < queue_count; i++) {
-            if (!need[i] || !queues_[i].fence)
+            if (need[i] <= frame_completed_[i] || !queues_[i].fence)
                 continue;
             // never reuse a slot whose frame is still running: wait it out unless the device is gone
             bool done = wait_value(queues_[i].fence.get(), need[i], 10'000);
             while (!done && device_ && device_->GetDeviceRemovedReason() == S_OK)
                 done = wait_value(queues_[i].fence.get(), need[i], 10'000);
-            if (!done)
+            if (done)
+                frame_completed_[i] = need[i];
+            else
                 report_error("frame wait did not complete");
         }
         reset_slot(slot_);
@@ -1708,7 +1726,7 @@ namespace conduit::d3d12 {
             slot_serials_[slot_][i] = queues_[i].serial.load();
         in_frame_ = false;
         retire_.seal(slot_serials_[slot_]);
-        retire_.collect_if_pending([this] { return completed(); });
+        retire_.collect_if_pending([this] { return completed(&slot_serials_[slot_]); });
     }
 
     void device::wait_idle() {

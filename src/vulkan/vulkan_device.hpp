@@ -418,7 +418,7 @@ namespace conduit::vk {
         void name_object(VkObjectType type, uint64_t handle, const char* name);
         void retire(std::function<void()> fn);
         void report_error(const std::string& message);
-        queue_serials completed();
+        queue_serials completed(const queue_serials* submitted = nullptr);
         void set_pending_acquire(VkSemaphore s) { pending_acquire_ = s; }
         void submit_present(VkSemaphore render_done);
 
@@ -560,6 +560,8 @@ namespace conduit::vk {
         uint64_t frame_ = 0;
         uint32_t slot_ = 0;
         std::vector<queue_serials> slot_serials_;
+        // Lower bounds proved on the frame thread for this device's monotonic queues.
+        queue_serials frame_completed_{};
         std::atomic<VkSemaphore> pending_acquire_{VK_NULL_HANDLE};
         std::atomic<bool> lost_{false};
     };

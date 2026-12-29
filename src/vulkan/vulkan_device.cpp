@@ -709,10 +709,21 @@ namespace conduit::vk {
         std::fprintf(stderr, "[rhi/vulkan] %s\n", message.c_str());
     }
 
-    queue_serials device::completed() {
+    queue_serials device::completed(const queue_serials* submitted) {
         queue_serials out{};
         for (size_t i = 0; i < queue_count; i++) {
+            // Frame retirement sees the same queue timelines as slot reuse.
+            // A fully drained lane cannot have a new completion to report.
+            const auto known = frame_completed_[i];
+            // At frame end the seal already captured every serial needed by this batch.
+            const auto serial = submitted ? (*submitted)[i] : queues_[i].serial.load(std::memory_order_relaxed);
+            if (serial <= known) {
+                out[i] = known;
+                continue;
+            }
             out[i] = timeline_value(*queues_[i].timeline);
+            if (out[i] != ~0ull && out[i] > known)
+                frame_completed_[i] = out[i];
         }
         return out;
     }
@@ -2548,10 +2559,15 @@ namespace conduit::vk {
         if (in_frame_)
             return false;
         const auto next = static_cast<uint32_t>((frame_ + 1) % options_.frames_in_flight);
-        const auto done = completed();
-        for (size_t i = 0; i < queue_count; ++i)
-            if (done[i] < slot_serials_[next][i])
+        for (size_t i = 0; i < queue_count; ++i) {
+            const auto need = slot_serials_[next][i];
+            if (need <= frame_completed_[i])
+                continue;
+            const uint64_t done = timeline_value(*queues_[i].timeline);
+            if (done < need || done == ~0ull)
                 return false;
+            frame_completed_[i] = done;
+        }
         return true;
     }
 
@@ -2568,13 +2584,15 @@ namespace conduit::vk {
 
         const queue_serials& need = slot_serials_[slot_];
         for (size_t i = 0; i < queue_count; i++) {
-            if (!need[i])
+            if (need[i] <= frame_completed_[i])
                 continue;
             // reusing a slot early would corrupt a slow frame still in flight, so keep waiting for a long time
             bool ok = false;
             for (int attempt = 0; attempt < 12 && !ok; attempt++)
                 ok = timeline_wait(*queues_[i].timeline, need[i], 10'000'000'000ull);
-            if (!ok) {
+            if (ok)
+                frame_completed_[i] = need[i];
+            else {
                 report_error("frame wait did not complete");
                 lost_ = true;
             }
@@ -2588,7 +2606,7 @@ namespace conduit::vk {
             slot_serials_[slot_][i] = queues_[i].serial.load();
         in_frame_ = false;
         retire_.seal(slot_serials_[slot_]);
-        retire_.collect_if_pending([this] { return completed(); });
+        retire_.collect_if_pending([this] { return completed(&slot_serials_[slot_]); });
     }
 
     void device::wait_idle() {
