@@ -69,7 +69,7 @@ namespace conduit {
             history state;
         };
         history& overflow(uint64_t resource);
-        std::vector<overflow_slot> overflow_history_;
+        std::vector<overflow_slot> overflow_history_, direct_;
         size_t generation_ = 0, occupied_ = 0;
         std::vector<queue_graph_step> schedule_;
         std::vector<std::array<size_t, queue_count>> ancestry_;

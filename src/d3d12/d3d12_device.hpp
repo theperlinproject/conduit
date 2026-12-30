@@ -290,6 +290,8 @@ namespace conduit::d3d12 {
         void copy_texture(texture_handle dst, texture_handle src, std::span<const texture_copy> regions) override;
         bool generate_mips(texture_handle texture) override;
         bool generate_sampled_mips(texture_handle texture, state initial) override;
+        bool generate_sampled_mip_batch(std::span<const texture_handle> textures,
+                                        std::span<const state> initial) override;
         void fill_buffer(buffer_handle dst, uint64_t offset, uint64_t size, uint32_t value) override;
         void resolve_texture(texture_handle dst, texture_handle src) override;
         void begin_rendering(const rendering_desc& desc) override;
@@ -325,6 +327,7 @@ namespace conduit::d3d12 {
 
     private:
         bool record_mips(texture_handle texture, state initial, state final);
+        bool record_mip_set(std::span<const texture_handle> textures, std::span<const state> initial, state final);
         void flush_bindings();
         void flush_draw_bindings();
         void fail(const std::string& message);

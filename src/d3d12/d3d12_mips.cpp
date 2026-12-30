@@ -203,52 +203,96 @@ float depthMain(Varying v) : SV_Depth {
     }
 
     bool cmd_list::record_mips(texture_handle h, state initial, state final) {
-        auto* t = device_.textures_.get(h);
-        if (!t || in_rendering_ || queue_ != queue_type::graphics || t->desc.samples != 1 ||
-            t->desc.dim != texture_dim::tex2d || t->layers != 1 || t->simultaneous ||
-            !has(t->desc.usage, texture_usage::copy_src) || !has(t->desc.usage, texture_usage::copy_dst) ||
-            !has(t->desc.usage, texture_usage::sampled) ||
-            !has(device_.caps_.format_support(t->desc.format), format_use::mip_blit))
+        return record_mip_set(std::span(&h, 1), std::span(&initial, 1), final);
+    }
+
+    bool cmd_list::generate_sampled_mip_batch(std::span<const texture_handle> textures,
+                                               std::span<const state> initial) {
+        return detail::valid_mip_batch(textures, initial) && record_mip_set(textures, initial, state::shader_read);
+    }
+
+    bool cmd_list::record_mip_set(std::span<const texture_handle> textures, std::span<const state> initial,
+                                  state final) {
+        if (in_rendering_ || queue_ != queue_type::graphics)
             return false;
-        if (t->mips <= 1)
-            return initial == final;
-        const bool depth = is_depth_format(t->desc.format);
-        if (!has(t->desc.usage, depth ? texture_usage::depth_target : texture_usage::color_target))
+        struct chain {
+            texture_rec* texture;
+            uint32_t descriptors;
+            const D3D12_CPU_DESCRIPTOR_HANDLE* targets;
+        };
+        std::array<chain, detail::mip_batch_limit> chains;
+        for (size_t i = 0; i < textures.size(); ++i) {
+            auto* t = device_.textures_.get(textures[i]);
+            if (!t || t->desc.samples != 1 || t->desc.dim != texture_dim::tex2d || t->layers != 1 ||
+                t->simultaneous || !has(t->desc.usage, texture_usage::copy_src) ||
+                !has(t->desc.usage, texture_usage::copy_dst) || !has(t->desc.usage, texture_usage::sampled) ||
+                !has(device_.caps_.format_support(t->desc.format), format_use::mip_blit))
+                return false;
+            if (t->mips <= 1)
+                return textures.size() == 1 && initial[0] == final;
+            const auto usage = is_depth_format(t->desc.format) ? texture_usage::depth_target : texture_usage::color_target;
+            if (!has(t->desc.usage, usage))
+                return false;
+            if (i) {
+                const auto* first = chains[0].texture;
+                if (first->desc.format != t->desc.format || first->mips != t->mips ||
+                    first->desc.width != t->desc.width || first->desc.height != t->desc.height)
+                    return false;
+                for (size_t j = 0; j < i; ++j)
+                    if (chains[j].texture->resource.get() == t->resource.get())
+                        return false;
+            }
+            chains[i].texture = t;
+        }
+        const auto* first = chains[0].texture;
+        const bool depth = is_depth_format(first->desc.format);
+        auto* pso = device_.mip_pipeline(first->desc.format);
+        if (!pso || !device_.in_frame_)
             return false;
-        auto* pso = device_.mip_pipeline(t->desc.format);
-        uint32_t descriptors = 0;
-        if (!pso || !device_.in_frame_ || !device_.mip_descriptors(*t, descriptors))
-            return false;
-        ID3D12DescriptorHeap* heaps[] = {device_.resource_heap_.heap(), device_.sampler_heap_.heap()};
-        list_->SetDescriptorHeaps(2, heaps);
+        for (size_t i = 0; i < textures.size(); ++i) {
+            auto& c = chains[i];
+            if (!device_.mip_descriptors(*c.texture, c.descriptors))
+                return false;
+            const auto offset = c.descriptors - device_.mip_base_;
+            c.targets = offset < mip_views::capacity ? device_.mip_targets_.data() + offset : nullptr;
+        }
+        if (!heaps_set_) {
+            ID3D12DescriptorHeap* heaps[] = {device_.resource_heap_.heap(), device_.sampler_heap_.heap()};
+            list_->SetDescriptorHeaps(2, heaps);
+        }
         list_->SetGraphicsRootSignature(device_.mip_root_.get());
         list_->SetPipelineState(pso);
         list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        const auto offset = descriptors - device_.mip_base_;
-        const auto* targets = offset < mip_views::capacity ? device_.mip_targets_.data() + offset : nullptr;
         const state target = depth ? state::depth_write : state::color_target;
-        detail::record_mip_chain(
-            h, t->mips,
-            {final == state::shader_read ? state::shader_read : state::shader_read_fragment, target, initial, final},
-            [&](std::span<const texture_barrier> transitions) { barrier(transitions, {}); },
-            [&](uint32_t i) {
-                const auto view = targets ? targets[i - 1] : device_.render_view(*t, i, 0, depth);
+        const auto sync = [&](std::span<const texture_barrier> transitions) { barrier(transitions, {}); };
+        const auto draw = [&](uint32_t level) {
+            const uint32_t w = std::max(1u, first->desc.width >> level);
+            const uint32_t h = std::max(1u, first->desc.height >> level);
+            const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
+            const D3D12_RECT scissor{0, 0, static_cast<LONG>(w), static_cast<LONG>(h)};
+            list_->RSSetViewports(1, &viewport);
+            list_->RSSetScissorRects(1, &scissor);
+            for (size_t i = 0; i < textures.size(); ++i) {
+                const auto& c = chains[i];
+                const auto view = c.targets ? c.targets[level - 1] : device_.render_view(*c.texture, level, 0, depth);
                 if (depth)
                     list_->OMSetRenderTargets(0, nullptr, FALSE, &view);
                 else
                     list_->OMSetRenderTargets(1, &view, FALSE, nullptr);
-                const uint32_t w = std::max(1u, t->desc.width >> i), ht = std::max(1u, t->desc.height >> i);
-                const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(w), static_cast<float>(ht), 0, 1};
-                const D3D12_RECT scissor{0, 0, static_cast<LONG>(w), static_cast<LONG>(ht)};
-                list_->RSSetViewports(1, &viewport);
-                list_->RSSetScissorRects(1, &scissor);
-                list_->SetGraphicsRootDescriptorTable(0, device_.resource_heap_.gpu(descriptors + i - 1));
+                list_->SetGraphicsRootDescriptorTable(0, device_.resource_heap_.gpu(c.descriptors + level - 1));
                 list_->DrawInstanced(3, 1, 0, 0);
-                list_->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
-            });
-        // We changed native state outside the normal RHI graphics path.
-        // Force restoration before the next application draw/dispatch.
+            }
+            list_->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+        };
+        if (textures.size() == 1) {
+            const state read = final == state::shader_read ? state::shader_read : state::shader_read_fragment;
+            detail::record_mip_chain(textures[0], first->mips, {read, target, initial[0], final}, sync, draw);
+        } else {
+            detail::record_sampled_batch(textures, initial, first->mips, state::shader_read, target, sync, draw);
+        }
         invalidate_bound_state();
+        // Internal draws used the same two device heaps as the application.
+        heaps_set_ = true;
         have_viewport_ = have_scissor_ = false;
         return true;
     }

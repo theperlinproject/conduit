@@ -309,6 +309,11 @@ namespace conduit {
             for (auto r : ranges)
                 copy_buffer(dst, r.dst_offset, src, r.src_offset, r.bytes);
         }
+        // Independent, equally sized chains. On success every level is shader-readable.
+        // On failure no GPU commands have been recorded and callers can use the scalar path.
+        virtual bool generate_sampled_mip_batch(std::span<const texture_handle>, std::span<const state>) {
+            return false;
+        }
     };
 
     // Caller flushes before any intervening command, barrier or end of list.

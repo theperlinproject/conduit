@@ -19,10 +19,19 @@ namespace conduit {
             if (a.queue != b.queue || a.wait_for_swapchain != b.swapchain || a.uses.size() != b.uses ||
                 a.after.size() != b.after)
                 return false;
-            for (const auto& use : a.uses) {
-                const auto& saved = uses_[u++];
-                if (use.resource != saved.resource || use.access != saved.access)
+            if (b.uses == 2) {
+                const auto* uses = a.uses.data();
+                const auto* saved = uses_.data() + u;
+                if (uses[0].resource != saved[0].resource || uses[1].resource != saved[1].resource ||
+                    uses[0].access != saved[0].access || uses[1].access != saved[1].access)
                     return false;
+                u += 2;
+            } else {
+                for (const auto& use : a.uses) {
+                    const auto& saved = uses_[u++];
+                    if (use.resource != saved.resource || use.access != saved.access)
+                        return false;
+                }
             }
             for (auto dep : a.after)
                 if (dep != edges_[e++])
@@ -143,6 +152,7 @@ namespace conduit {
         occupied_ = 0;
         if (++generation_ == 0) {
             overflow_history_.clear();
+            direct_.clear();
             generation_ = 1;
         }
         const auto access_history = [&](uint64_t resource) -> history& {
@@ -151,6 +161,16 @@ namespace conduit {
             if (!slot.key || slot.key == resource) {
                 slot.key = resource;
                 return slot.state;
+            }
+            // Allocate only after the first collision in a large graph.
+            if (nodes.size() >= 128) {
+                if (direct_.empty())
+                    direct_.resize(256);
+                auto& entry = direct_[(resource ^ (resource >> 32)) & 255u];
+                if (entry.generation != generation_)
+                    entry = {resource, generation_, {}};
+                if (entry.key == resource)
+                    return entry.state;
             }
             return overflow(resource);
         };

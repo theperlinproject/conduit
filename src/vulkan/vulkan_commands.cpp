@@ -432,6 +432,51 @@ namespace conduit::vk {
         return record_mips(h, initial, state::shader_read);
     }
 
+    bool cmd_list::generate_sampled_mip_batch(std::span<const texture_handle> textures,
+                                               std::span<const state> initial) {
+        if (in_rendering_ || queue_ != queue_type::graphics || !detail::valid_mip_batch(textures, initial))
+            return false;
+        std::array<const texture_rec*, detail::mip_batch_limit> images;
+        for (size_t i = 0; i < textures.size(); ++i) {
+            const auto* t = device_.textures_.get(textures[i]);
+            if (!t || t->desc.samples != 1 || t->desc.dim != texture_dim::tex2d || t->desc.depth_or_layers != 1 ||
+                t->desc.mips < 2 || !has(t->desc.usage, texture_usage::copy_src) ||
+                !has(t->desc.usage, texture_usage::copy_dst) || !has(t->desc.usage, texture_usage::sampled) ||
+                !has(device_.caps_.format_support(t->desc.format), format_use::mip_blit))
+                return false;
+            if (i && (t->desc.width != images[0]->desc.width || t->desc.height != images[0]->desc.height ||
+                      t->desc.mips != images[0]->desc.mips))
+                return false;
+            for (size_t j = 0; j < i; ++j)
+                if (images[j]->image == t->image)
+                    return false;
+            images[i] = t;
+        }
+        const auto& desc = images[0]->desc;
+        detail::record_sampled_batch(
+            textures, initial, desc.mips, state::copy_src, state::copy_dst,
+            [&](std::span<const texture_barrier> batch) { record_barriers(batch, {}, desc.mips); },
+            [&](uint32_t level) {
+                VkImageBlit region{};
+                region.srcOffsets[1] = {static_cast<int32_t>(mip_extent(desc.width, level - 1)),
+                                        static_cast<int32_t>(mip_extent(desc.height, level - 1)), 1};
+                region.dstOffsets[1] = {static_cast<int32_t>(mip_extent(desc.width, level)),
+                                        static_cast<int32_t>(mip_extent(desc.height, level)), 1};
+                for (size_t i = 0; i < textures.size(); ++i) {
+                    const auto* t = images[i];
+                    if (device_.use_validator_)
+                        device_.validator_.expect_texture(textures[i], {level, 1, 0, 1}, state::copy_dst,
+                                                          "GenerateMips dst");
+                    region.srcSubresource = {t->aspect, level - 1, 0, 1};
+                    region.dstSubresource = {t->aspect, level, 0, 1};
+                    const auto filter = t->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+                    device_.fn_.vkCmdBlitImage(cmd_, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->image,
+                                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, filter);
+                }
+            });
+        return true;
+    }
+
     bool cmd_list::record_mips(texture_handle h, state initial, state final) {
         const texture_rec* t = device_.textures_.get(h);
         if (!t || in_rendering_ || queue_ != queue_type::graphics || t->desc.samples != 1 ||

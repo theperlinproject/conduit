@@ -53,7 +53,60 @@ static void verify(uint32_t levels, state read, state write, state initial = sta
         check(states[i] == (levels > 1 && i < levels ? final : initial));
 }
 
+static void verify_batch(uint32_t count, uint32_t levels, state read, state write) {
+    std::array<texture_handle, detail::mip_batch_limit> handles{};
+    std::array<state, detail::mip_batch_limit> initial{};
+    constexpr std::array inputs{state::color_target, state::copy_dst, state::shader_read, state::depth_write,
+                                state::shader_write, state::copy_src, state::depth_read_sampled};
+    std::array<std::array<state, 32>, detail::mip_batch_limit> states{};
+    for (uint32_t i = 0; i < count; ++i) {
+        handles[i] = texture_handle{i + 1};
+        initial[i] = inputs[i % inputs.size()];
+        states[i].fill(initial[i]);
+    }
+    const auto textures = std::span(handles).first(count);
+    const auto before = std::span(initial).first(count);
+    check(detail::valid_mip_batch(textures, before));
+    check(!detail::valid_mip_batch(textures, before.first(1)));
+    uint32_t batches = 0, passes = 0;
+    detail::record_sampled_batch(
+        textures, before, levels, read, write,
+        [&](std::span<const texture_barrier> batch) {
+            ++batches;
+            check(!batch.empty() && batch.size() <= 2 * count);
+            for (const auto& barrier : batch) {
+                const auto index = barrier.texture.value - 1;
+                check(index < count);
+                const auto& range = barrier.range;
+                check(range.base_mip + range.mip_count <= levels);
+                for (auto i = range.base_mip; i < range.base_mip + range.mip_count; ++i) {
+                    check(states[index][i] == barrier.before);
+                    states[index][i] = barrier.after;
+                }
+            }
+        },
+        [&](uint32_t level) {
+            check(level == ++passes);
+            for (uint32_t i = 0; i < count; ++i)
+                check(states[i][level - 1] == read && states[i][level] == write);
+        });
+    check(batches == levels && passes == levels - 1);
+    for (uint32_t i = 0; i < count; ++i)
+        for (uint32_t level = 0; level < levels; ++level)
+            check(states[i][level] == state::shader_read);
+    handles[1] = handles[0];
+    check(!detail::valid_mip_batch(textures, before));
+    handles[1] = {};
+    check(!detail::valid_mip_batch(textures, before));
+}
+
 int main() {
+    for (uint32_t n = 2; n <= detail::mip_batch_limit; ++n)
+        for (uint32_t levels = 2; levels <= 32; ++levels) {
+            verify_batch(n, levels, state::copy_src, state::copy_dst);
+            verify_batch(n, levels, state::shader_read, state::color_target);
+            verify_batch(n, levels, state::shader_read, state::depth_write);
+        }
     using d3d12::mip_views;
     mip_views views;
     check(views.acquire(0) == mip_views::invalid);

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <span>
 #include <utility>
+#include <type_traits>
 #include <vector>
 
 namespace conduit {
@@ -53,26 +54,18 @@ namespace conduit {
         }
 
         T* get(h handle) const {
-            if (!handle.index())
-                return nullptr;
-            const place at = place_of(handle.index() - 1);
-            handle_pool::slot* page = pages_[at.page].load(std::memory_order_acquire);
-            if (!page)
-                return nullptr;
-            handle_pool::slot& slot = page[at.offset];
-            if (slot.status.load(std::memory_order_acquire) != (alive_bit | handle.generation()))
-                return nullptr;
-            return &slot.value;
+            auto* entry = lookup(handle);
+            return entry ? &entry->value : nullptr;
         }
 
         bool free(h handle, T* out = nullptr) {
             std::lock_guard lock(mutex_);
-            T* value = get(handle);
-            if (!value)
+            auto* entry = lookup(handle);
+            if (!entry)
                 return false;
             if (out)
-                *out = std::move(*value);
-            release_slot(handle);
+                *out = std::move(entry->value);
+            release_slot(handle, *entry);
             return true;
         }
 
@@ -84,9 +77,9 @@ namespace conduit {
                 const auto batch = handles.first((std::min)(size_t{64}, handles.size()));
                 std::lock_guard lock(mutex_);
                 for (h handle : batch) {
-                    if (const T* value = get(handle)) {
-                        capture(*value);
-                        release_slot(handle);
+                    if (auto* entry = lookup(handle)) {
+                        capture(std::as_const(entry->value));
+                        release_slot(handle, *entry);
                         ++count;
                     }
                 }
@@ -104,11 +97,11 @@ namespace conduit {
             while (head) {
                 std::lock_guard lock(mutex_);
                 for (unsigned i = 0; i < 64 && head; ++i) {
-                    const T* value = get(head);
-                    if (!value)
+                    auto* entry = lookup(head);
+                    if (!entry)
                         return count;
-                    const h successor = next(*value);
-                    release_slot(head);
+                    const h successor = next(std::as_const(entry->value));
+                    release_slot(head, *entry);
                     head = successor;
                     ++count;
                 }
@@ -161,10 +154,25 @@ namespace conduit {
             return pages_[at.page].load(std::memory_order_relaxed)[at.offset];
         }
 
+        slot* lookup(h handle) const {
+            if (!handle.index())
+                return nullptr;
+            const place at = place_of(handle.index() - 1);
+            handle_pool::slot* page = pages_[at.page].load(std::memory_order_acquire);
+            if (!page)
+                return nullptr;
+            handle_pool::slot& slot = page[at.offset];
+            if (slot.status.load(std::memory_order_acquire) != (alive_bit | handle.generation()))
+                return nullptr;
+            return &slot;
+        }
+
         // Caller holds mutex_ and has checked this generation.
-        void release_slot(h handle) {
-            auto& entry = slot_at(handle.index() - 1);
-            entry.value = T{};
+        void release_slot(h handle, slot& entry) {
+            // The next allocation replaces the complete value before publishing
+            // the new generation. Only owning records need destruction here.
+            if constexpr (!std::is_trivially_copyable_v<T> || !std::is_trivially_default_constructible_v<T>)
+                entry.value = T{};
             entry.status.store((handle.generation() + 1) & generation_mask, std::memory_order_release);
             free_list_.push_back(handle.index() - 1);
             --live_;

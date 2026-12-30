@@ -498,6 +498,17 @@ namespace conduit::d3d12 {
             rtvs[i] = device_.render_view(*t, a.mip, a.layer, false);
             if (a.load == load_op::clear)
                 list_->ClearRenderTargetView(rtvs[i], a.clear.data(), 0, nullptr);
+            else if (a.load == load_op::dont_care && !t->external && !t->simultaneous && !a.resolve &&
+                     t->desc.dim == texture_dim::tex2d && t->layers == 1 && t->desc.samples == 1 &&
+                     t->planes == 1 && a.layer == 0 && a.mip < t->mips &&
+                     t->states.get(a.mip) == D3D12_RESOURCE_STATE_RENDER_TARGET) {
+                // A full overwrite can discard the selected mip only. Other
+                // levels may still hold history sampled by later passes.
+                D3D12_DISCARD_REGION region{};
+                region.FirstSubresource = a.mip;
+                region.NumSubresources = 1;
+                list_->DiscardResource(t->resource.get(), &region);
+            }
             if (a.resolve)
                 pending_resolves_.push_back({a.texture, a.resolve});
             color_formats_[i] = t->desc.format;
