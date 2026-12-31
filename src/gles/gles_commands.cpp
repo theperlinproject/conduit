@@ -527,7 +527,7 @@ namespace conduit::gles {
         if (features_.desktop)
             gl_.glEnable(0x8DB9 /* GL_FRAMEBUFFER_SRGB */);
         gl_.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-        surface.swap();
+        frame_timer_.swap(gl_, [&] { surface.swap(); });
     }
 
     // ---------------------------------------------------------------- replay

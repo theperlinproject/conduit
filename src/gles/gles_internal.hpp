@@ -7,6 +7,7 @@
 #include "common/util.hpp"
 #include "common/upload_pages.hpp"
 #include "gles/gles_gl.hpp"
+#include "gles/frame_timer.hpp"
 #include "gles/recorded_state.hpp"
 #include "common/group_entry_lookup.hpp"
 #include "gles/gl_thread.hpp"
@@ -660,6 +661,7 @@ namespace conduit::gles {
         std::unordered_map<std::string, bool> reported_;
 
         device_counters counters_;
+        frame_timer frame_timer_;
         std::atomic<uint64_t> buffer_bytes_{0};
         std::atomic<uint64_t> texture_bytes_{0};
         std::atomic<uint32_t> live_buffers_{0};

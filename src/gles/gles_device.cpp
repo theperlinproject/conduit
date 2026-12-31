@@ -254,6 +254,8 @@ namespace conduit::gles {
             level >= 32 || ext("GL_EXT_texture_border_clamp") || ext("GL_OES_texture_border_clamp");
         features_.map_range = gl_.glMapBufferRange && gl_.glUnmapBuffer;
         features_.vsync_off = context_->can_disable_vsync();
+        if (options_.sample_gpu_time && !desktop && ext("GL_EXT_disjoint_timer_query"))
+            frame_timer_.enable_gpu(gl_);
         return true;
     }
 
@@ -830,6 +832,7 @@ namespace conduit::gles {
     }
 
     void device::release_all() {
+        frame_timer_.release(gl_);
         const auto delete_buffer = [&](buffer_handle, buffer& b) {
             if (b.gl)
                 gl_.glDeleteBuffers(1, &b.gl);
@@ -982,8 +985,10 @@ namespace conduit::gles {
             }
             counters_.count_submit();
             thread_.post([this, stream = std::move(stream)]() mutable {
-                replay(stream);
-                gl_.glFlush();
+                frame_timer_.driver_work([&] {
+                    replay(stream);
+                    gl_.glFlush();
+                });
                 recycle_streams(std::span<detail::command_bytes>(&stream, 1));
             });
             return;
@@ -1016,9 +1021,11 @@ namespace conduit::gles {
         for (const fence_op& w : waits)
             if (!wait_now(w.fence, w.value, 10'000'000'000ull))
                 report_error("a submit waited 10 seconds on a fence that was never signalled");
-        for (const detail::command_bytes& s : streams)
-            replay(s);
-        gl_.glFlush();
+        frame_timer_.driver_work([&] {
+            for (const detail::command_bytes& s : streams)
+                replay(s);
+            gl_.glFlush();
+        });
         for (const fence_op& s : signals)
             signal_now(s.fence, s.value);
     }
@@ -1059,6 +1066,7 @@ namespace conduit::gles {
     device_stats device::stats() const {
         device_stats s;
         counters_.fill(s);
+        frame_timer_.fill(s);
         s.buffer_bytes = buffer_bytes_;
         s.texture_bytes = texture_bytes_;
         s.live_buffers = live_buffers_;

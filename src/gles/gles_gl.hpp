@@ -153,7 +153,13 @@
     X(glEnablei, void, (GLenum, GLuint))                                                                               \
     X(glDisablei, void, (GLenum, GLuint))                                                                              \
     X(glSamplerParameterfv, void, (GLuint, GLenum, const GLfloat*))                                                    \
-    X(glUniform1iv, void, (GLint, GLsizei, const GLint*))
+    X(glUniform1iv, void, (GLint, GLsizei, const GLint*))                                                              \
+    X(glGenQueries, void, (GLsizei, GLuint*))                                                                          \
+    X(glDeleteQueries, void, (GLsizei, const GLuint*))                                                                 \
+    X(glBeginQuery, void, (GLenum, GLuint))                                                                            \
+    X(glEndQuery, void, (GLenum))                                                                                      \
+    X(glGetQueryObjectuiv, void, (GLuint, GLenum, GLuint*))                                                            \
+    X(glGetQueryObjectui64v, void, (GLuint, GLenum, GLuint64*))
 
 // values that only exist in newer headers, or only in extension headers
 #ifndef GL_SHADER_STORAGE_BUFFER
@@ -229,6 +235,12 @@
 #define GL_R16_EXT 0x822A
 #define GL_RG16_EXT 0x822C
 #define GL_RGBA16_EXT 0x805B
+#endif
+#ifndef GL_TIME_ELAPSED_EXT
+#define GL_TIME_ELAPSED_EXT 0x88BF
+#endif
+#ifndef GL_GPU_DISJOINT_EXT
+#define GL_GPU_DISJOINT_EXT 0x8FBB
 #endif
 #ifndef GL_COLOR_BUFFER_BIT
 #define GL_COLOR_BUFFER_BIT 0x00004000

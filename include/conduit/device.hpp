@@ -178,6 +178,8 @@ namespace conduit {
         bool cache_gles_program_binaries = false;
         // Only enable if shaders never depend on the per-native-call draw ID resetting to zero.
         bool merge_adjacent_indirect_draws = false;
+        // OpenGL ES has no timestamps. Where the driver can time a span, time one frame in sixteen for device_stats.
+        bool sample_gpu_time = false;
     };
 
     struct work_graph_desc {

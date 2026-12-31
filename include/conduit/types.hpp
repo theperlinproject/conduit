@@ -677,5 +677,12 @@ namespace conduit {
         uint32_t live_pipelines = 0;
         uint32_t live_bind_groups = 0;
         uint64_t pipelines_pending = 0;
+        // Only backends that run the driver on a thread of their own fill these, in nanoseconds since the
+        // device was created: replaying the command lists, and handing finished images to the window.
+        uint64_t driver_thread_ns = 0;
+        uint64_t present_ns = 0;
+        // The timed frames and what the graphics card needed for them, see device_options::sample_gpu_time.
+        uint64_t gpu_time_ns = 0;
+        uint64_t gpu_time_frames = 0;
     };
 }
