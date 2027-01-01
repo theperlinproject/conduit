@@ -109,6 +109,8 @@ namespace conduit {
         // nonuniformly even without runtime arrays or partially bound descriptors.
         bool nonuniform_sampled_textures = false;
         bool tessellation_shaders = false;
+        bool registered_device = false;
+        bool split_frame = false;
     };
 
     struct device_limits {
@@ -180,6 +182,10 @@ namespace conduit {
         bool merge_adjacent_indirect_draws = false;
         // OpenGL ES has no timestamps. Where the driver can time a span, time one frame in sixteen for device_stats.
         bool sample_gpu_time = false;
+        // Optional native factory owns the SDK's original device reference.
+        std::shared_ptr<void> (*registered_d3d12)(void* adapter) = nullptr;
+        // Request a linked pair with peer access to common attachments.
+        bool split_frame = false;
     };
 
     struct work_graph_desc {

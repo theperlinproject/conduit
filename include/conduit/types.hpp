@@ -544,6 +544,9 @@ namespace conduit {
         uint32_t color_count = 0;
         depth_attachment depth;
         const char* name = nullptr;
+        // Independent raster draws only, on a fresh list. No side effects
+        // beyond color/depth, subpass reads, external images or resolves.
+        bool split_frame = false;
     };
 
     struct viewport {

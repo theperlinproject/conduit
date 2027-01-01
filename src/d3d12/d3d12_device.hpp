@@ -535,6 +535,8 @@ namespace conduit::d3d12 {
         uint32_t frames_in_flight() const { return options_.frames_in_flight; }
 
     private:
+        // Destroy after all dependent command queues and device references.
+        std::shared_ptr<void> registered_device_;
         winrt::com_ptr<ID3D12Device> device_;
         winrt::com_ptr<ID3D12Device4> device4_;
         winrt::com_ptr<IDXGIAdapter1> adapter_;

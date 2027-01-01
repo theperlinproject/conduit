@@ -1,3 +1,4 @@
+#include <conduit/frame_regions.hpp>
 #include "common/mip_chain.hpp"
 #include "vulkan/vulkan_device.hpp"
 
@@ -75,6 +76,9 @@ namespace conduit::vk {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         device_.fn_.vkBeginCommandBuffer(cmd_, &bi);
+        split_pass_ = false;
+        if (device_.linked_)
+            device_.fn_.vkCmdSetDeviceMask(cmd_, 1);
     }
 
     void cmd_list::end() {
@@ -545,10 +549,23 @@ namespace conduit::vk {
                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     }
 
+    void cmd_list::peer_dependency() {
+        VkMemoryBarrier2 memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        memory.srcStageMask = memory.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        memory.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        memory.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.dependencyFlags = VK_DEPENDENCY_DEVICE_GROUP_BIT;
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &memory;
+        device_.fn_.vkCmdPipelineBarrier2(cmd_, &dep);
+    }
+
     void cmd_list::begin_rendering(const rendering_desc& desc) {
         if (in_rendering_)
             fail("BeginRendering inside a rendering pass");
         VkRenderingAttachmentInfo colors[max_color_targets]{};
+        bool eligible = device_.linked_ && desc.split_frame && desc.color_count == 1;
         VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         VkRenderingAttachmentInfo stencil{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         bool have_depth = false, have_stencil = false;
@@ -576,6 +593,7 @@ namespace conduit::vk {
                 fail("BeginRendering: unknown colour attachment");
                 continue;
             }
+            eligible &= !t->external && !a.resolve && t->desc.samples == 1;
             if (!has(t->desc.usage, texture_usage::color_target))
                 fail("BeginRendering: '" + t->name + "' lacks ColorTarget usage");
             if (device_.use_validator_)
@@ -608,6 +626,7 @@ namespace conduit::vk {
             if (!t) {
                 fail("BeginRendering: unknown depth attachment");
             } else {
+                eligible &= !t->external && t->desc.samples == 1;
                 if (!has(t->desc.usage, texture_usage::depth_target))
                     fail("BeginRendering: '" + t->name + "' lacks DepthTarget usage");
                 if (device_.use_validator_)
@@ -645,6 +664,24 @@ namespace conduit::vk {
             ri.pColorAttachments = colors;
             ri.pDepthAttachment = have_depth ? &depth : nullptr;
             ri.pStencilAttachment = have_stencil ? &stencil : nullptr;
+            VkDeviceGroupRenderPassBeginInfo group{VK_STRUCTURE_TYPE_DEVICE_GROUP_RENDER_PASS_BEGIN_INFO};
+            VkRect2D areas[2]{};
+            if (device_.linked_) {
+                group.deviceMask = 1;
+                ri.pNext = &group;
+                split_pass_ = eligible && target_height_ >= 720 && target_width_ >= 1024;
+                if (split_pass_) {
+                    split_row_ = split_row(target_height_);
+                    areas[0] = {{0, 0}, {target_width_, split_row_}};
+                    areas[1] = {{0, static_cast<int32_t>(split_row_)}, {target_width_, target_height_ - split_row_}};
+                    group.deviceMask = 3;
+                    group.deviceRenderAreaCount = 2;
+                    group.pDeviceRenderAreas = areas;
+                    device_.fn_.vkCmdSetDeviceMask(cmd_, 3);
+                    peer_dependency();
+                    have_scissor_ = have_viewport_ = false;
+                }
+            }
             device_.fn_.vkCmdBeginRendering(cmd_, &ri);
         } else {
             // Vulkan 1.1 without VK_KHR_dynamic_rendering: the same pass as a render pass and a framebuffer
@@ -708,6 +745,12 @@ namespace conduit::vk {
         else
             device_.fn_.vkCmdEndRenderPass(cmd_);
         in_rendering_ = false;
+        if (split_pass_) {
+            peer_dependency();
+            device_.fn_.vkCmdSetDeviceMask(cmd_, 1);
+            split_pass_ = false;
+            have_scissor_ = false;
+        }
     }
 
     void cmd_list::set_pipeline(pipeline_handle handle) {
@@ -821,7 +864,22 @@ namespace conduit::vk {
             return;
         scissor_ = next;
         have_scissor_ = true;
-        device_.fn_.vkCmdSetScissor(cmd_, 0, 1, &scissor_);
+        emit_scissor();
+    }
+
+    void cmd_list::emit_scissor() {
+        if (!split_pass_) {
+            device_.fn_.vkCmdSetScissor(cmd_, 0, 1, &scissor_);
+            return;
+        }
+        const rect input{scissor_.offset.x, scissor_.offset.y, scissor_.extent.width, scissor_.extent.height};
+        for (uint32_t i = 0; i < 2; ++i) {
+            const auto r = clip_rows(input, i ? split_row_ : 0, i ? target_height_ : split_row_);
+            const VkRect2D clipped{{r.x, r.y}, {r.width, r.height}};
+            device_.fn_.vkCmdSetDeviceMask(cmd_, 1u << i);
+            device_.fn_.vkCmdSetScissor(cmd_, 0, 1, &clipped);
+        }
+        device_.fn_.vkCmdSetDeviceMask(cmd_, 3);
     }
 
     void cmd_list::set_vertex_buffer(uint32_t slot, buffer_handle buffer, uint64_t offset) {
@@ -911,7 +969,7 @@ namespace conduit::vk {
                 if (have_viewport_)
                     device_.fn_.vkCmdSetViewport(cmd_, 0, 1, &viewport_);
                 if (have_scissor_)
-                    device_.fn_.vkCmdSetScissor(cmd_, 0, 1, &scissor_);
+                    emit_scissor();
                 device_.fn_.vkCmdSetStencilReference(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_ref_);
                 vertex_dirty_ |= vertex_mask_;
                 if (ibuffer_)

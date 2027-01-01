@@ -421,7 +421,64 @@ namespace conduit::vk {
         ci.pQueueCreateInfos = queue_create_infos_.data();
         ci.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
         ci.ppEnabledExtensionNames = extensions.data();
-        const VkResult created = vkCreateDevice(physical_, &ci, nullptr, &device_);
+        // Keep a single resource namespace. Only form a group when both
+        // physical devices belong to the same driver-advertised pair.
+        if (options_.split_frame && api13 && inst_->api_version >= VK_API_VERSION_1_3 &&
+            !options_.validation && !options_.state_validation && dynamic_rendering_ &&
+            sync2_ && timeline_native_ && !options_.hooks.device_feature_chain &&
+            phys_.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+            vkEnumeratePhysicalDeviceGroups) {
+            uint32_t count = 0;
+            if (vkEnumeratePhysicalDeviceGroups(inst_->instance, &count, nullptr) == VK_SUCCESS && count) {
+                std::vector<VkPhysicalDeviceGroupProperties> groups(count);
+                for (auto& g : groups)
+                    g.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+                if (vkEnumeratePhysicalDeviceGroups(inst_->instance, &count, groups.data()) == VK_SUCCESS) {
+                    for (const auto& g : groups) {
+                        if (g.physicalDeviceCount != 2 ||
+                            (g.physicalDevices[0] != physical_ && g.physicalDevices[1] != physical_))
+                            continue;
+                        VkPhysicalDevice pair[] = {physical_, g.physicalDevices[g.physicalDevices[0] == physical_]};
+                        VkPhysicalDeviceProperties other{};
+                        vkGetPhysicalDeviceProperties(pair[1], &other);
+                        if (other.deviceID != phys_.props.deviceID || other.vendorID != phys_.props.vendorID ||
+                            other.apiVersion < VK_API_VERSION_1_3)
+                            continue;
+                        VkDeviceGroupDeviceCreateInfo group{VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO};
+                        group.pNext = ci.pNext;
+                        group.physicalDeviceCount = 2;
+                        group.pPhysicalDevices = pair;
+                        ci.pNext = &group;
+                        en12.bufferDeviceAddressMultiDevice = f_bda && sup12.bufferDeviceAddressMultiDevice;
+                        VkDevice candidate = VK_NULL_HANDLE;
+                        if ((!f_bda || en12.bufferDeviceAddressMultiDevice) &&
+                            vkCreateDevice(physical_, &ci, nullptr, &candidate) == VK_SUCCESS) {
+                            volkLoadDeviceTable(&fn_, candidate);
+                            bool usable = fn_.vkCmdSetDeviceMask && fn_.vkGetDeviceGroupPeerMemoryFeatures;
+                            constexpr VkPeerMemoryFeatureFlags required =
+                                VK_PEER_MEMORY_FEATURE_GENERIC_SRC_BIT | VK_PEER_MEMORY_FEATURE_GENERIC_DST_BIT;
+                            for (uint32_t h = 0; usable && h < mem_props_.memoryHeapCount; ++h) {
+                                if (!(mem_props_.memoryHeaps[h].flags & VK_MEMORY_HEAP_MULTI_INSTANCE_BIT))
+                                    continue;
+                                VkPeerMemoryFeatureFlags features = 0;
+                                fn_.vkGetDeviceGroupPeerMemoryFeatures(candidate, h, 1, 0, &features);
+                                usable = (features & required) == required;
+                            }
+                            if (usable) {
+                                device_ = candidate;
+                                linked_ = true;
+                            } else {
+                                fn_.vkDestroyDevice(candidate, nullptr);
+                            }
+                        }
+                        ci.pNext = &en2;
+                        en12.bufferDeviceAddressMultiDevice = VK_FALSE;
+                        break;
+                    }
+                }
+            }
+        }
+        const VkResult created = linked_ ? VK_SUCCESS : vkCreateDevice(physical_, &ci, nullptr, &device_);
         if (created != VK_SUCCESS) {
             error = "vkCreateDevice failed (" + std::to_string(created) + ")";
             device_ = VK_NULL_HANDLE;
@@ -536,6 +593,7 @@ namespace conduit::vk {
         caps_.features.bindless = f_runtime_array && f_partially_bound && f_nonuniform;
         caps_.features.nonuniform_sampled_textures = f_nonuniform;
         caps_.features.enhanced_barriers = sync2_;
+        caps_.features.split_frame = linked_;
         caps_.features.timestamp_queries = phys_.props.limits.timestampComputeAndGraphics != 0;
         caps_.features.pipeline_cache_blob = pipeline_cache_ != VK_NULL_HANDLE;
         caps_.features.async_compute = queues_[1].queue != queues_[0].queue;
@@ -808,11 +866,27 @@ namespace conduit::vk {
 
         buffer_rec rec;
         VmaAllocationInfo info{};
+        if (linked_)
+            ai.flags |= VMA_ALLOCATION_CREATE_DONT_BIND_BIT;
         VkResult r = vmaCreateBuffer(allocator_, &bi, &ai, &rec.buffer, &rec.alloc, &info);
         if (r != VK_SUCCESS && desc.memory == memory_class::gpu_mappable) {
             ai.requiredFlags = 0;
             host(false);
+            if (linked_)
+                ai.flags |= VMA_ALLOCATION_CREATE_DONT_BIND_BIT;
             r = vmaCreateBuffer(allocator_, &bi, &ai, &rec.buffer, &rec.alloc, &info);
+        }
+        if (linked_ && r == VK_SUCCESS) {
+            // All aliases address device zero, including uploads and indirect arguments.
+            const uint32_t indices[] = {0, 0};
+            VkBindBufferMemoryDeviceGroupInfo group{VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_DEVICE_GROUP_INFO};
+            group.deviceIndexCount = 2;
+            group.pDeviceIndices = indices;
+            const auto heap = mem_props_.memoryTypes[info.memoryType].heapIndex;
+            const bool multi = mem_props_.memoryHeaps[heap].flags & VK_MEMORY_HEAP_MULTI_INSTANCE_BIT;
+            r = vmaBindBufferMemory2(allocator_, rec.alloc, 0, rec.buffer, multi ? &group : nullptr);
+            if (r != VK_SUCCESS)
+                vmaDestroyBuffer(allocator_, rec.buffer, rec.alloc);
         }
         if (r != VK_SUCCESS) {
             report_error("CreateBuffer '" + std::string(desc.name ? desc.name : "") + "' failed (" + std::to_string(r) +
@@ -918,7 +992,21 @@ namespace conduit::vk {
         // lazily allocated where the device has such a heap (mobile), ordinary memory elsewhere
         if (transient)
             ai.preferredFlags = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
-        const VkResult r = vmaCreateImage(allocator_, &ii, &ai, &rec.image, &rec.alloc, nullptr);
+        if (linked_)
+            ai.flags |= VMA_ALLOCATION_CREATE_DONT_BIND_BIT;
+        VmaAllocationInfo memory{};
+        VkResult r = vmaCreateImage(allocator_, &ii, &ai, &rec.image, &rec.alloc, linked_ ? &memory : nullptr);
+        if (linked_ && r == VK_SUCCESS) {
+            const uint32_t indices[] = {0, 0};
+            VkBindImageMemoryDeviceGroupInfo group{VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_DEVICE_GROUP_INFO};
+            group.deviceIndexCount = 2;
+            group.pDeviceIndices = indices;
+            const auto heap = mem_props_.memoryTypes[memory.memoryType].heapIndex;
+            const bool multi = mem_props_.memoryHeaps[heap].flags & VK_MEMORY_HEAP_MULTI_INSTANCE_BIT;
+            r = vmaBindImageMemory2(allocator_, rec.alloc, 0, rec.image, multi ? &group : nullptr);
+            if (r != VK_SUCCESS)
+                vmaDestroyImage(allocator_, rec.image, rec.alloc);
+        }
         if (r != VK_SUCCESS) {
             report_error("CreateTexture '" + rec.name + "' failed (" + std::to_string(r) + ")");
             return {};
@@ -2070,6 +2158,7 @@ namespace conduit::vk {
             for (VkCommandBuffer c : cmds) {
                 VkCommandBufferSubmitInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
                 ci.commandBuffer = c;
+                ci.deviceMask = linked_ ? 3u : 1u;
                 infos.push_back(ci);
             }
             auto sem_info = [](VkSemaphore s, uint64_t value) {

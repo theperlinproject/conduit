@@ -283,6 +283,10 @@ namespace conduit::vk {
         bool have_pipeline_ = false;
         bool pipeline_pending_ = false;
         bool in_rendering_ = false;
+        bool split_pass_ = false;
+        uint32_t split_row_ = 0;
+        void emit_scissor();
+        void peer_dependency();
         std::array<bind_group_handle, max_bind_groups> groups_{};
         std::array<std::array<uint32_t, max_dynamic_offsets>, max_bind_groups> dynamic_offsets_{};
         std::array<uint32_t, max_bind_groups> dynamic_counts_{};
@@ -442,6 +446,7 @@ namespace conduit::vk {
         VolkDeviceTable fn_{};
         VkDevice device_ = VK_NULL_HANDLE;
         VkPhysicalDevice physical_ = VK_NULL_HANDLE;
+        bool linked_ = false;
         VmaAllocator allocator_ = nullptr;
         std::shared_ptr<instance_state> inst_;
         physical_info phys_;

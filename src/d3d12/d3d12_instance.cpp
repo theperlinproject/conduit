@@ -261,6 +261,13 @@ namespace conduit::d3d12 {
     }
 
     bool device::init(std::string& error) {
+        if (!device_ && options_.registered_d3d12 && !options_.hooks.d3d12_create_device) {
+            registered_device_ = options_.registered_d3d12(static_cast<IDXGIAdapter*>(adapter_.get()));
+            if (registered_device_) {
+                device_.copy_from(static_cast<ID3D12Device*>(registered_device_.get()));
+                caps_.features.registered_device = true;
+            }
+        }
         if (!device_ && FAILED(inst_->lib.create_device(adapter_.get(), D3D_FEATURE_LEVEL_12_0,
                                                         winrt::guid_of<ID3D12Device>(), device_.put_void()))) {
             error = "D3D12CreateDevice failed";
