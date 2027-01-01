@@ -59,9 +59,7 @@ int main(int argc, char** argv) {
     // Every texel of the patch is different. What lies behind it must not be read.
     auto* to = static_cast<uint8_t*>(dev->map(patch));
     std::fill_n(to, bd.size, uint8_t{255});
-    const auto value = [](uint32_t x, uint32_t y) {
-        return static_cast<uint8_t>(100 + y * part + x);
-    };
+    const auto value = [](uint32_t x, uint32_t y) { return static_cast<uint8_t>(100 + y * part + x); };
     for (uint32_t y = 0; y < part; y++)
         for (uint32_t x = 0; x < part; x++)
             std::fill_n(to + y * pitch + x * 4, 4, value(x, y));
