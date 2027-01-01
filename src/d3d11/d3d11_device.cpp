@@ -111,6 +111,10 @@ namespace conduit::d3d11 {
     }
 
     bool device::finish_init() {
+        D3D11_FEATURE_DATA_THREADING threading{};
+        driver_command_lists_ =
+            SUCCEEDED(device_->CheckFeatureSupport(D3D11_FEATURE_THREADING, &threading, sizeof(threading))) &&
+            threading.DriverCommandLists != FALSE;
         device1_ = device_.try_as<ID3D11Device1>();
         if (device1_) {
             D3D11_FEATURE_DATA_D3D11_OPTIONS options11{};

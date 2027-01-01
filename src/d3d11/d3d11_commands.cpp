@@ -103,6 +103,18 @@ namespace conduit::d3d11 {
         copy_to_constant(*d, dst_offset, size);
     }
 
+    // without command lists in the driver, the runtime plays a deferred context back itself. it then adds the
+    // offset of the box to the source as well, which is documented and was never changed
+    void cmd_list::update_part(ID3D11Resource* resource, UINT subresource, const D3D11_BOX& box, const uint8_t* data,
+                               UINT row_pitch, UINT depth_pitch, UINT block_bytes, UINT block_width,
+                               UINT block_height) {
+        if (!device_.driver_command_lists_)
+            data -= static_cast<size_t>(box.front) * depth_pitch +
+                    static_cast<size_t>(box.top / block_height) * row_pitch +
+                    static_cast<size_t>(box.left / block_width) * block_bytes;
+        ctx_->UpdateSubresource(resource, subresource, &box, data, row_pitch, depth_pitch);
+    }
+
     void cmd_list::copy_buffer_to_texture(texture_handle dst, buffer_handle src,
                                           std::span<const buffer_texture_copy> regions) {
         recorded_ = true;
@@ -125,8 +137,15 @@ namespace conduit::d3d11 {
             const bool whole = r.x == 0 && r.y == 0 && r.z == 0 && r.width >= mip_extent(t->desc.width, r.mip) &&
                                r.height >= mip_extent(t->desc.height, r.mip) &&
                                (!volume || depth >= (std::max)(1u, depth_of(t->desc) >> r.mip));
-            ctx_->UpdateSubresource(t->resource.get(), subresource(t->desc, r.mip, volume ? 0 : r.layer),
-                                    whole ? nullptr : &box, b->shadow.data() + r.buffer_offset, row_pitch, depth_pitch);
+            const UINT index = subresource(t->desc, r.mip, volume ? 0 : r.layer);
+            const uint8_t* data = b->shadow.data() + r.buffer_offset;
+            if (whole) {
+                ctx_->UpdateSubresource(t->resource.get(), index, nullptr, data, row_pitch, depth_pitch);
+            } else {
+                const format_info& info = get_format_info(t->desc.format);
+                update_part(t->resource.get(), index, box, data, row_pitch, depth_pitch, info.bytes_per_block,
+                            info.block_width, info.block_height);
+            }
         }
     }
 
@@ -214,7 +233,7 @@ namespace conduit::d3d11 {
         static thread_local detail::fill_pattern_cache<> cache;
         const auto data = cache.acquire(static_cast<size_t>(size / 4), value);
         const D3D11_BOX box{static_cast<UINT>(offset), 0, 0, static_cast<UINT>(offset + size), 1, 1};
-        ctx_->UpdateSubresource(b->main.get(), 0, &box, data.words.data(), 0, 0);
+        update_part(b->main.get(), 0, box, reinterpret_cast<const uint8_t*>(data.words.data()), 0, 0, 1);
         copy_to_constant(*b, offset, size);
     }
 

@@ -246,6 +246,9 @@ namespace conduit::d3d11 {
 
         device& device_;
         queue_type queue_;
+        void update_part(ID3D11Resource* resource, UINT subresource, const D3D11_BOX& box, const uint8_t* data,
+                         UINT row_pitch, UINT depth_pitch, UINT block_bytes, UINT block_width = 1,
+                         UINT block_height = 1);
         winrt::com_ptr<ID3D11DeviceContext> ctx_;
         winrt::com_ptr<ID3D11DeviceContext1> ctx1_;
         winrt::com_ptr<ID3D11CommandList> finished_;
@@ -471,6 +474,8 @@ namespace conduit::d3d11 {
         std::atomic<int64_t> buffer_bytes_{0}, texture_bytes_{0};
         std::atomic<int32_t> live_buffers_{0}, live_textures_{0}, live_pipelines_{0}, live_groups_{0};
         bool constant_offsetting_ = false;
+        // the driver records command lists itself, see cmd_list::update_part
+        bool driver_command_lists_ = false;
         uint64_t frame_ = 0;
         fence_handle frame_fence_;
         std::mutex frame_groups_mutex_;
