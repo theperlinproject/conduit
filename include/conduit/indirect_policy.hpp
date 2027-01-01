@@ -23,14 +23,11 @@ namespace conduit {
         const bool large = a.dedicated_vram >= (8ull << 30);
         switch (a.vendor_id) {
         case vendor_id::amd:
-            return large ? indirect_policy{128, 256, 1024, 384, true}
-                         : indirect_policy{224, 448, 2048, 768, true};
+            return large ? indirect_policy{128, 256, 1024, 384, true} : indirect_policy{224, 448, 2048, 768, true};
         case vendor_id::nvidia:
-            return large ? indirect_policy{128, 256, 2048, 512, true}
-                         : indirect_policy{224, 448, 3072, 768, true};
+            return large ? indirect_policy{128, 256, 2048, 512, true} : indirect_policy{224, 448, 3072, 768, true};
         case vendor_id::intel:
-            return large ? indirect_policy{192, 384, 2048, 768, true}
-                         : indirect_policy{256, 512, 4096, 1024, true};
+            return large ? indirect_policy{192, 384, 2048, 768, true} : indirect_policy{256, 512, 4096, 1024, true};
         default:
             return {};
         }

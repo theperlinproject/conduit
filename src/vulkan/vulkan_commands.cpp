@@ -339,7 +339,6 @@ namespace conduit::vk {
         }
     }
 
-
     void cmd_list::copy_buffer_to_texture(texture_handle dst, buffer_handle src,
                                           std::span<const buffer_texture_copy> regions) {
         texture_rec* t = device_.textures_.get(dst);
@@ -437,7 +436,7 @@ namespace conduit::vk {
     }
 
     bool cmd_list::generate_sampled_mip_batch(std::span<const texture_handle> textures,
-                                               std::span<const state> initial) {
+                                              std::span<const state> initial) {
         if (in_rendering_ || queue_ != queue_type::graphics || !detail::valid_mip_batch(textures, initial))
             return false;
         std::array<const texture_rec*, detail::mip_batch_limit> images;

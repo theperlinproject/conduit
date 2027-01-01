@@ -56,7 +56,7 @@ static void verify(uint32_t levels, state read, state write, state initial = sta
 static void verify_batch(uint32_t count, uint32_t levels, state read, state write) {
     std::array<texture_handle, detail::mip_batch_limit> handles{};
     std::array<state, detail::mip_batch_limit> initial{};
-    constexpr std::array inputs{state::color_target, state::copy_dst, state::shader_read, state::depth_write,
+    constexpr std::array inputs{state::color_target, state::copy_dst, state::shader_read,       state::depth_write,
                                 state::shader_write, state::copy_src, state::depth_read_sampled};
     std::array<std::array<state, 32>, detail::mip_batch_limit> states{};
     for (uint32_t i = 0; i < count; ++i) {

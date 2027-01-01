@@ -207,7 +207,7 @@ float depthMain(Varying v) : SV_Depth {
     }
 
     bool cmd_list::generate_sampled_mip_batch(std::span<const texture_handle> textures,
-                                               std::span<const state> initial) {
+                                              std::span<const state> initial) {
         return detail::valid_mip_batch(textures, initial) && record_mip_set(textures, initial, state::shader_read);
     }
 
@@ -223,14 +223,15 @@ float depthMain(Varying v) : SV_Depth {
         std::array<chain, detail::mip_batch_limit> chains;
         for (size_t i = 0; i < textures.size(); ++i) {
             auto* t = device_.textures_.get(textures[i]);
-            if (!t || t->desc.samples != 1 || t->desc.dim != texture_dim::tex2d || t->layers != 1 ||
-                t->simultaneous || !has(t->desc.usage, texture_usage::copy_src) ||
-                !has(t->desc.usage, texture_usage::copy_dst) || !has(t->desc.usage, texture_usage::sampled) ||
+            if (!t || t->desc.samples != 1 || t->desc.dim != texture_dim::tex2d || t->layers != 1 || t->simultaneous ||
+                !has(t->desc.usage, texture_usage::copy_src) || !has(t->desc.usage, texture_usage::copy_dst) ||
+                !has(t->desc.usage, texture_usage::sampled) ||
                 !has(device_.caps_.format_support(t->desc.format), format_use::mip_blit))
                 return false;
             if (t->mips <= 1)
                 return textures.size() == 1 && initial[0] == final;
-            const auto usage = is_depth_format(t->desc.format) ? texture_usage::depth_target : texture_usage::color_target;
+            const auto usage =
+                is_depth_format(t->desc.format) ? texture_usage::depth_target : texture_usage::color_target;
             if (!has(t->desc.usage, usage))
                 return false;
             if (i) {

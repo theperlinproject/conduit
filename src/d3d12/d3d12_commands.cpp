@@ -277,7 +277,6 @@ namespace conduit::d3d12 {
             list_->CopyBufferRegion(d->resource.get(), to, s->resource.get(), from, bytes);
     }
 
-
     namespace {
         bool footprint(const texture_rec& t, const buffer_texture_copy& r, D3D12_PLACED_SUBRESOURCE_FOOTPRINT& out,
                        std::string& why) {
@@ -499,9 +498,8 @@ namespace conduit::d3d12 {
             if (a.load == load_op::clear)
                 list_->ClearRenderTargetView(rtvs[i], a.clear.data(), 0, nullptr);
             else if (a.load == load_op::dont_care && !t->external && !t->simultaneous && !a.resolve &&
-                     t->desc.dim == texture_dim::tex2d && t->layers == 1 && t->desc.samples == 1 &&
-                     t->planes == 1 && a.layer == 0 && a.mip < t->mips &&
-                     t->states.get(a.mip) == D3D12_RESOURCE_STATE_RENDER_TARGET) {
+                     t->desc.dim == texture_dim::tex2d && t->layers == 1 && t->desc.samples == 1 && t->planes == 1 &&
+                     a.layer == 0 && a.mip < t->mips && t->states.get(a.mip) == D3D12_RESOURCE_STATE_RENDER_TARGET) {
                 // A full overwrite can discard the selected mip only. Other
                 // levels may still hold history sampled by later passes.
                 D3D12_DISCARD_REGION region{};

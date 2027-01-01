@@ -1041,9 +1041,7 @@ namespace conduit::gles {
             groups.swap(frame_groups_[frame_slot()]);
         }
         if (!groups.empty())
-            thread_.post([this, groups = std::move(groups)] {
-                bind_groups_.free_many(groups);
-            });
+            thread_.post([this, groups = std::move(groups)] { bind_groups_.free_many(groups); });
     }
 
     void device::end_frame() {

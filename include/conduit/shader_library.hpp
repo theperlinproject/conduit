@@ -48,18 +48,23 @@ namespace conduit {
         const texture_slot* find_texture(std::string_view name) const;
         const program_info* find(std::string_view name) const;
         std::span<const uint8_t> code(const program_info& program, shader_stage stage, shader_target target) const {
-            const auto offset = reinterpret_cast<uintptr_t>(&program) -
-                                reinterpret_cast<uintptr_t>(programs_.data());
+            const auto offset = reinterpret_cast<uintptr_t>(&program) - reinterpret_cast<uintptr_t>(programs_.data());
             const auto t = static_cast<size_t>(target);
-            if (offset >= programs_.size() * sizeof(program_info) || offset % sizeof(program_info) ||
-                t >= targets)
+            if (offset >= programs_.size() * sizeof(program_info) || offset % sizeof(program_info) || t >= targets)
                 return {};
             size_t row;
             switch (stage) {
-            case shader_stage::vertex: row = 0; break;
-            case shader_stage::fragment: row = targets; break;
-            case shader_stage::compute: row = 2 * targets; break;
-            default: return {};
+            case shader_stage::vertex:
+                row = 0;
+                break;
+            case shader_stage::fragment:
+                row = targets;
+                break;
+            case shader_stage::compute:
+                row = 2 * targets;
+                break;
+            default:
+                return {};
             }
             const auto& b = blobs_[offset / sizeof(program_info)][row + t];
             return b.bytes ? data_.subspan(b.offset, b.bytes) : std::span<const uint8_t>{};

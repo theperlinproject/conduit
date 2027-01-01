@@ -201,7 +201,6 @@ namespace conduit::metal {
         }
     }
 
-
     void cmd_list::copy_buffer_to_texture(texture_handle dst, buffer_handle src,
                                           std::span<const buffer_texture_copy> regions) {
         texture* t = device_.textures_.get(dst);

@@ -163,8 +163,7 @@ namespace conduit::metal {
 
         for (uint32_t i = 1; i < static_cast<uint32_t>(format::count); i++) {
             const format fmt = static_cast<format>(i);
-            format_use use = to_vertex_format(fmt) != MTLVertexFormatInvalid ? format_use::vertex
-                                                                            : format_use::none;
+            format_use use = to_vertex_format(fmt) != MTLVertexFormatInvalid ? format_use::vertex : format_use::none;
             if (to_pixel_format(fmt) == MTLPixelFormatInvalid) {
                 caps_.formats[i] = use;
                 continue;

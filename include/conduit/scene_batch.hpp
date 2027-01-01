@@ -28,8 +28,7 @@ namespace conduit {
 
         // Empty on any allocation failure. The owner retains responsibility
         // for barriers, interleaved serial work and a single ordered submit.
-        template<class Dispatch>
-        std::span<command_list* const> record(Dispatch&& dispatch) {
+        template <class Dispatch> std::span<command_list* const> record(Dispatch&& dispatch) {
             if (!count)
                 return {};
             const auto lists = dispatch(std::span<const recording_job>(jobs).first(count));

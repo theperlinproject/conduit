@@ -68,8 +68,8 @@ namespace conduit::detail {
     // Only adjacent levels of the same chain depend on each other. Record one
     // dependency per level across all images, preserving each image's entry state.
     template <class Barrier, class Generate>
-    void record_sampled_batch(std::span<const texture_handle> textures, std::span<const state> initial,
-                              uint32_t levels, state read, state write, Barrier&& barrier, Generate&& generate) {
+    void record_sampled_batch(std::span<const texture_handle> textures, std::span<const state> initial, uint32_t levels,
+                              state read, state write, Barrier&& barrier, Generate&& generate) {
         if (levels < 2 || textures.size() > mip_batch_limit || textures.size() != initial.size())
             return;
         std::array<texture_barrier, 2 * mip_batch_limit> batch;
