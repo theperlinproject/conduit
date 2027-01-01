@@ -8,7 +8,7 @@ namespace conduit {
     // Stream a field from CPU records directly into a mapped ring. The tail
     // metadata stays on the host. Source and destination must be disjoint.
     template <class Record, class Field>
-    bool stream_instances(std::span<std::byte> dst, std::span<const Record> records, Field Record::* field) {
+    bool stream_instances(std::span<std::byte> dst, std::span<const Record> records, Field Record::*field) {
         static_assert(std::is_trivially_copyable_v<Field>);
         if (!field || records.size() > dst.size() / sizeof(Field))
             return false;
