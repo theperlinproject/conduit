@@ -6,6 +6,7 @@
 #include "common/handle_pool.hpp"
 #include "common/retire_queue.hpp"
 #include "common/state_validator.hpp"
+#include "common/submit_thread.hpp"
 #include "common/util.hpp"
 
 #include <volk.h>
@@ -399,6 +400,7 @@ namespace conduit::vk {
 
         command_list* acquire_command_list(queue_type queue) override;
         void submit(queue_type queue, const submit_desc& desc) override;
+        bool set_submit_thread(bool enabled) override;
         std::unique_ptr<conduit::swapchain> create_swapchain(const swapchain_desc& desc) override;
 
         std::optional<bool> next_frame_ready() override;
@@ -426,7 +428,14 @@ namespace conduit::vk {
         void report_error(const std::string& message);
         queue_serials completed(const queue_serials* submitted = nullptr);
         void set_pending_acquire(VkSemaphore s) { pending_acquire_ = s; }
-        void submit_present(VkSemaphore render_done);
+        // Submits the wait of the last acquire and signals render_done, then runs the present after it.
+        void submit_present(VkSemaphore render_done, std::function<void()> present);
+        detail::submit_thread& submissions() { return submissions_; }
+        // The driver allows no submission from another thread during this wait.
+        VkResult wait_device() {
+            submissions_.flush();
+            return fn_.vkDeviceWaitIdle(device_);
+        }
 
         // paths that depend on what the driver has. Vulkan 1.3 (or the KHR extensions on 1.2) takes the first
         // branch of each; Vulkan 1.1 drivers get render passes, classic barriers and fence emulation instead
@@ -505,7 +514,12 @@ namespace conduit::vk {
         void poll_timeline(timeline& t);
         std::shared_ptr<pooled_fence> acquire_fence();
         VkResult queue_submit(queue_info& q, std::span<const VkCommandBuffer> cmds, std::span<const timeline_op> waits,
-                              std::span<const timeline_op> signals, VkSemaphore binary_wait, VkSemaphore binary_signal);
+                              std::span<const timeline_op> signals, VkSemaphore binary_wait, VkSemaphore binary_signal,
+                              uint64_t reserved_serial = 0);
+        void queue_later(queue_info& q, std::vector<VkCommandBuffer> cmds,
+                         std::vector<std::pair<std::shared_ptr<timeline>, uint64_t>> waits,
+                         std::vector<std::pair<std::shared_ptr<timeline>, uint64_t>> signals, VkSemaphore binary_wait,
+                         VkSemaphore binary_signal, std::function<void()> after);
 
         std::mutex fence_pool_mutex_;
         std::vector<VkFence> free_fences_;
@@ -571,6 +585,7 @@ namespace conduit::vk {
         queue_serials frame_completed_{};
         std::atomic<VkSemaphore> pending_acquire_{VK_NULL_HANDLE};
         std::atomic<bool> lost_{false};
+        detail::submit_thread submissions_;
     };
 
     std::unique_ptr<instance> create_instance(const instance_options& options);

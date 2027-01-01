@@ -1599,6 +1599,36 @@ namespace conduit::d3d12 {
             native.push_back(list->native());
         }
         counters_.add(total);
+        if (submissions_.running()) {
+            struct fence_point {
+                winrt::com_ptr<ID3D12Fence> fence;
+                uint64_t value;
+            };
+            const auto points = [this](std::span<const fence_op> ops) {
+                std::vector<fence_point> out;
+                out.reserve(ops.size());
+                for (const fence_op& op : ops)
+                    if (fence_rec* f = fences_.get(op.fence))
+                        out.push_back({f->fence, op.value});
+                return out;
+            };
+            auto waits = points(desc.waits), signals = points(desc.signals);
+            // The serial is known at once, so a frame slot or a retired resource can wait for work that is still queued.
+            std::lock_guard lock(q.mutex);
+            const uint64_t serial = q.serial.load() + 1;
+            q.serial.store(serial);
+            submissions_.post([&q, serial, lists = native, waits = std::move(waits), signals = std::move(signals)] {
+                for (const auto& [fence, value] : waits)
+                    q.queue->Wait(fence.get(), value);
+                if (!lists.empty())
+                    q.queue->ExecuteCommandLists(static_cast<UINT>(lists.size()), lists.data());
+                for (const auto& [fence, value] : signals)
+                    q.queue->Signal(fence.get(), value);
+                q.queue->Signal(q.fence.get(), serial);
+            });
+            counters_.count_submit();
+            return;
+        }
         std::lock_guard lock(q.mutex);
         for (const fence_op& w : desc.waits)
             if (fence_rec* f = fences_.get(w.fence))
@@ -1614,9 +1644,20 @@ namespace conduit::d3d12 {
         counters_.count_submit();
     }
 
+    bool device::set_submit_thread(bool enabled) {
+        if (enabled == submissions_.running())
+            return enabled;
+        if (enabled)
+            submissions_.start();
+        else
+            submissions_.stop();
+        return enabled;
+    }
+
     void device::signal_serial(queue_type) {}
 
     std::unique_ptr<conduit::swapchain> device::create_swapchain(const swapchain_desc& desc) {
+        submissions_.flush();
         return make_swapchain(*this, desc);
     }
 
@@ -1730,6 +1771,7 @@ namespace conduit::d3d12 {
     }
 
     void device::wait_idle() {
+        submissions_.flush();
         for (size_t i = 0; i < queue_count; i++) {
             if (!queues_[i].fence)
                 continue;

@@ -42,7 +42,8 @@ namespace conduit::vk {
         compile_threads_.clear();
         if (!device_)
             return;
-        fn_.vkDeviceWaitIdle(device_);
+        wait_device();
+        submissions_.stop();
         retire_.flush_all();
 
         buffers_.for_each([&](buffer_handle, buffer_rec& r) { vmaDestroyBuffer(allocator_, r.buffer, r.alloc); });
@@ -423,10 +424,9 @@ namespace conduit::vk {
         ci.ppEnabledExtensionNames = extensions.data();
         // Keep a single resource namespace. Only form a group when both
         // physical devices belong to the same driver-advertised pair.
-        if (options_.split_frame && api13 && inst_->api_version >= VK_API_VERSION_1_3 &&
-            !options_.validation && !options_.state_validation && dynamic_rendering_ &&
-            sync2_ && timeline_native_ && !options_.hooks.device_feature_chain &&
-            phys_.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+        if (options_.split_frame && api13 && inst_->api_version >= VK_API_VERSION_1_3 && !options_.validation &&
+            !options_.state_validation && dynamic_rendering_ && sync2_ && timeline_native_ &&
+            !options_.hooks.device_feature_chain && phys_.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
             vkEnumeratePhysicalDeviceGroups) {
             uint32_t count = 0;
             if (vkEnumeratePhysicalDeviceGroups(inst_->instance, &count, nullptr) == VK_SUCCESS && count) {
@@ -2111,6 +2111,21 @@ namespace conduit::vk {
         }
 
         counters_.add(total);
+        if (submissions_.running()) {
+            const auto points = [this](std::span<const fence_op> ops) {
+                std::vector<std::pair<std::shared_ptr<timeline>, uint64_t>> out;
+                out.reserve(ops.size());
+                for (const fence_op& op : ops)
+                    if (fence_rec* f = fences_.get(op.fence))
+                        out.emplace_back(f->timeline, op.value);
+                return out;
+            };
+            const bool takes_image = queue_type == conduit::queue_type::graphics && desc.wait_for_swapchain;
+            queue_later(q, cmds, points(desc.waits), points(desc.signals),
+                        takes_image ? pending_acquire_.exchange(VK_NULL_HANDLE) : VK_NULL_HANDLE, VK_NULL_HANDLE, {});
+            counters_.count_submit();
+            return;
+        }
         for (const fence_op& w : desc.waits)
             if (fence_rec* f = fences_.get(w.fence))
                 waits.push_back({f->timeline.get(), w.value});
@@ -2132,8 +2147,54 @@ namespace conduit::vk {
         counters_.count_submit();
     }
 
-    void device::submit_present(VkSemaphore render_done) {
+    bool device::set_submit_thread(bool enabled) {
+        // Without timeline semaphores a submission waits for other work on the calling thread.
+        enabled = enabled && timeline_native_;
+        if (enabled == submissions_.running())
+            return enabled;
+        if (enabled)
+            submissions_.start();
+        else
+            submissions_.stop();
+        return enabled;
+    }
+
+    void device::queue_later(queue_info& q, std::vector<VkCommandBuffer> cmds,
+                             std::vector<std::pair<std::shared_ptr<timeline>, uint64_t>> waits,
+                             std::vector<std::pair<std::shared_ptr<timeline>, uint64_t>> signals,
+                             VkSemaphore binary_wait, VkSemaphore binary_signal, std::function<void()> after) {
+        // The serial is known at once, so a frame slot or a retired resource can wait for work that is still queued.
+        std::lock_guard lock(*q.mutex);
+        const uint64_t serial = q.serial.load() + 1;
+        q.serial.store(serial);
+        submissions_.post([this, &q, serial, cmds = std::move(cmds), waits = std::move(waits),
+                           signals = std::move(signals), binary_wait, binary_signal, after = std::move(after)] {
+            const auto raw = [](const auto& points) {
+                std::vector<timeline_op> out;
+                out.reserve(points.size());
+                for (const auto& [target, value] : points)
+                    out.push_back({target.get(), value});
+                return out;
+            };
+            const auto before = raw(waits), done = raw(signals);
+            const VkResult r = queue_submit(q, cmds, before, done, binary_wait, binary_signal, serial);
+            if (r != VK_SUCCESS) {
+                // Nothing will reach this serial any more, and the frames after it wait for it.
+                report_error("queue submit failed (" + std::to_string(r) + ")");
+                lost_ = true;
+                return;
+            }
+            if (after)
+                after();
+        });
+    }
+
+    void device::submit_present(VkSemaphore render_done, std::function<void()> present) {
         VkSemaphore acquire = pending_acquire_.exchange(VK_NULL_HANDLE);
+        if (submissions_.running()) {
+            queue_later(queues_[0], {}, {}, {}, acquire, render_done, std::move(present));
+            return;
+        }
         const VkResult r = queue_submit(queues_[0], {}, {}, {}, acquire, render_done);
         if (r != VK_SUCCESS) {
             report_error("present submit failed");
@@ -2141,6 +2202,7 @@ namespace conduit::vk {
                 lost_ = true;
             }
         }
+        present();
     }
 
     // One submission, whatever the driver offers: synchronization2 plus timeline semaphores (Vulkan 1.3, the fast
@@ -2148,7 +2210,7 @@ namespace conduit::vk {
     // that the timelines track, with gpu waits turned into cpu waits.
     VkResult device::queue_submit(queue_info& q, std::span<const VkCommandBuffer> cmds,
                                   std::span<const timeline_op> waits, std::span<const timeline_op> signals,
-                                  VkSemaphore binary_wait, VkSemaphore binary_signal) {
+                                  VkSemaphore binary_wait, VkSemaphore binary_signal, uint64_t reserved_serial) {
         if (timeline_native_ && sync2_) {
             thread_local std::vector<VkCommandBufferSubmitInfo> infos;
             thread_local std::vector<VkSemaphoreSubmitInfo> wait_infos, signal_infos;
@@ -2178,7 +2240,7 @@ namespace conduit::vk {
                 signal_infos.push_back(sem_info(binary_signal, 0));
 
             std::lock_guard lock(*q.mutex);
-            const uint64_t serial = q.serial.load() + 1;
+            const uint64_t serial = reserved_serial ? reserved_serial : q.serial.load() + 1;
             signal_infos.push_back(sem_info(q.timeline->semaphore, serial));
             VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
             si.waitSemaphoreInfoCount = static_cast<uint32_t>(wait_infos.size());
@@ -2188,7 +2250,7 @@ namespace conduit::vk {
             si.signalSemaphoreInfoCount = static_cast<uint32_t>(signal_infos.size());
             si.pSignalSemaphoreInfos = signal_infos.data();
             const VkResult r = fn_.vkQueueSubmit2(q.queue, 1, &si, VK_NULL_HANDLE);
-            if (r == VK_SUCCESS)
+            if (r == VK_SUCCESS && !reserved_serial)
                 q.serial.store(serial);
             return r;
         }
@@ -2220,7 +2282,7 @@ namespace conduit::vk {
                 signal_values.push_back(0);
             }
             std::lock_guard lock(*q.mutex);
-            const uint64_t serial = q.serial.load() + 1;
+            const uint64_t serial = reserved_serial ? reserved_serial : q.serial.load() + 1;
             signal_sems.push_back(q.timeline->semaphore);
             signal_values.push_back(serial);
             VkTimelineSemaphoreSubmitInfo ti{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
@@ -2237,7 +2299,7 @@ namespace conduit::vk {
             si.signalSemaphoreCount = static_cast<uint32_t>(signal_sems.size());
             si.pSignalSemaphores = signal_sems.data();
             const VkResult r = fn_.vkQueueSubmit(q.queue, 1, &si, VK_NULL_HANDLE);
-            if (r == VK_SUCCESS)
+            if (r == VK_SUCCESS && !reserved_serial)
                 q.serial.store(serial);
             return r;
         }
@@ -2612,6 +2674,7 @@ namespace conduit::vk {
     }
 
     std::unique_ptr<conduit::swapchain> device::create_swapchain(const swapchain_desc& desc) {
+        submissions_.flush();
         return make_swapchain(*this, desc);
     }
 
@@ -2699,7 +2762,7 @@ namespace conduit::vk {
     }
 
     void device::wait_idle() {
-        fn_.vkDeviceWaitIdle(device_);
+        wait_device();
         if (!in_frame_) {
             queue_serials now;
             for (size_t i = 0; i < queue_count; i++)

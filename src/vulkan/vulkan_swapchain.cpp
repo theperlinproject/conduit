@@ -102,7 +102,7 @@ namespace conduit::vk {
 
         ~swapchain() override {
             drain_acquire();
-            dev_.fn_.vkDeviceWaitIdle(dev_.device_);
+            dev_.wait_device();
             destroy();
             for (VkSemaphore s : acquire_sems_)
                 dev_.fn_.vkDestroySemaphore(dev_.device_, s, nullptr);
@@ -126,6 +126,8 @@ namespace conduit::vk {
 
         bool acquire(image& out) override {
             out = {};
+            // The present before this one may have found out that the chain is outdated.
+            dev_.submissions().flush();
             if (!desc_.width || !desc_.height)
                 return false;
             if (!recover_surface())
@@ -196,13 +198,17 @@ namespace conduit::vk {
                 return;
             acquired_ = false;
             VkSemaphore done = render_done_[index_];
-            dev_.submit_present(done);
+            dev_.submit_present(done,
+                                [this, done, chain = swapchain_, index = index_] { present_now(done, chain, index); });
+        }
+
+        void present_now(VkSemaphore done, VkSwapchainKHR chain, uint32_t index) {
             VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
             pi.waitSemaphoreCount = 1;
             pi.pWaitSemaphores = &done;
             pi.swapchainCount = 1;
-            pi.pSwapchains = &swapchain_;
-            pi.pImageIndices = &index_;
+            pi.pSwapchains = &chain;
+            pi.pImageIndices = &index;
             std::lock_guard lock(*dev_.present_mutex());
             const VkResult r = dev_.fn_.vkQueuePresentKHR(dev_.present_queue(), &pi);
             if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
@@ -214,13 +220,14 @@ namespace conduit::vk {
         }
 
         bool resize(uint32_t width, uint32_t height) override {
+            dev_.submissions().flush();
             const bool same = desc_.width == width && desc_.height == height;
             desc_.width = width;
             desc_.height = height;
             if (!width || !height) {
                 needs_rebuild_ = true;
                 drain_acquire();
-                dev_.fn_.vkDeviceWaitIdle(dev_.device_);
+                dev_.wait_device();
                 destroy();
                 return false;
             }
@@ -252,6 +259,7 @@ namespace conduit::vk {
             if (!acquired_)
                 return;
             acquired_ = false;
+            dev_.submissions().flush();
             const VkSemaphore sem = dev_.pending_acquire_.exchange(VK_NULL_HANDLE);
             if (sem != VK_NULL_HANDLE)
                 dev_.queue_submit(dev_.queues_[0], {}, {}, {}, sem, VK_NULL_HANDLE);
@@ -272,7 +280,7 @@ namespace conduit::vk {
             needs_rebuild_ = true;
             surface_lost_ = true;
             drain_acquire();
-            dev_.fn_.vkDeviceWaitIdle(dev_.device_);
+            dev_.wait_device();
             destroy();
             if (surface_)
                 vkDestroySurfaceKHR(dev_.inst_->instance, surface_, nullptr);
@@ -316,7 +324,7 @@ namespace conduit::vk {
             }
             if (!ext.width || !ext.height) {
                 drain_acquire();
-                dev_.fn_.vkDeviceWaitIdle(dev_.device_);
+                dev_.wait_device();
                 destroy();
                 return false;
             }
@@ -408,7 +416,7 @@ namespace conduit::vk {
             ci.oldSwapchain = swapchain_;
 
             drain_acquire();
-            if (dev_.fn_.vkDeviceWaitIdle(dev_.device_) != VK_SUCCESS)
+            if (dev_.wait_device() != VK_SUCCESS)
                 return false;
             VkSwapchainKHR fresh = VK_NULL_HANDLE;
             const VkResult r = dev_.fn_.vkCreateSwapchainKHR(dev_.device_, &ci, nullptr, &fresh);

@@ -364,7 +364,6 @@ namespace conduit {
         std::array<buffer_region, 64> ranges_;
         buffer_handle dst_{}, src_{};
         size_t count_ = 0;
-
     };
 
     struct fence_op {
@@ -456,6 +455,13 @@ namespace conduit {
         // pooled: valid until passed to submit, recycled once its work completes
         virtual command_list* acquire_command_list(queue_type queue) = 0;
         virtual void submit(queue_type queue, const submit_desc& desc) = 0;
+        // Moves native submissions and presents to a thread of the device, in the same order. Call it from the
+        // submitting thread, outside recording. Resources and fences keep their rules. Turn it off around code that
+        // uses the native queue itself or measures the present call. Returns whether the thread is in use.
+        virtual bool set_submit_thread(bool enabled) {
+            (void)enabled;
+            return false;
+        }
         void submit(queue_type queue, command_list* list) {
             submit(queue, submit_desc{std::span<command_list* const>(&list, 1), {}, {}});
         }

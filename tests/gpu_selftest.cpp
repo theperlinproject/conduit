@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <string_view>
 #include <thread>
 
 using namespace conduit;
@@ -945,6 +946,10 @@ int main(int argc, char** argv) {
     if (!dev) {
         std::fprintf(stderr, "device creation failed\n");
         return 1;
+    }
+    if (argc > 3 && std::string_view(argv[3]) == "threaded" && !dev->set_submit_thread(true)) {
+        std::fprintf(stderr, "no submission thread\n");
+        return g_api == api::d3d12 ? 1 : 77;
     }
 
     test_buffer_round_trip(*dev);

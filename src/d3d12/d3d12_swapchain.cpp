@@ -124,6 +124,8 @@ namespace conduit::d3d12 {
             }
 
             bool acquire(image& out) override {
+                // The index and the latency object only move on with the present before this frame.
+                device_.submissions().flush();
                 if (width_ == 0 || height_ == 0)
                     return false;
 #if !defined(CONDUIT_HAS_UWP)
@@ -161,25 +163,31 @@ namespace conduit::d3d12 {
                     if (present_mode_ == present_mode::immediate && tearing_)
                         flags_out = DXGI_PRESENT_ALLOW_TEARING;
                 }
-                HRESULT hr;
-                {
-                    std::lock_guard lock(device_.direct_queue().mutex);
-                    hr = chain_->Present(interval, flags_out);
-#if defined(CONDUIT_HAS_UWP)
-                    if (hr == DXGI_ERROR_INVALID_CALL && flags_out == DXGI_PRESENT_ALLOW_TEARING) {
-                        // Keep flags_ unchanged: ResizeBuffers must retain the creation flags.
-                        tearing_ = false;
-                        std::fprintf(stderr, "[conduit] CoreWindow tearing rejected; using Present(0, 0)\n");
-                        hr = chain_->Present(0, 0);
-                    }
-#endif
+                if (auto& queue = device_.submissions(); queue.running()) {
+                    queue.post([this, interval, flags_out] { present_now(interval, flags_out); });
+                    return;
                 }
+                std::lock_guard lock(device_.direct_queue().mutex);
+                present_now(interval, flags_out);
+            }
+
+            void present_now(UINT interval, UINT flags_out) {
+                HRESULT hr = chain_->Present(interval, flags_out);
+#if defined(CONDUIT_HAS_UWP)
+                if (hr == DXGI_ERROR_INVALID_CALL && flags_out == DXGI_PRESENT_ALLOW_TEARING) {
+                    // Keep flags_ unchanged: ResizeBuffers must retain the creation flags.
+                    tearing_ = false;
+                    std::fprintf(stderr, "[conduit] CoreWindow tearing rejected; using Present(0, 0)\n");
+                    hr = chain_->Present(0, 0);
+                }
+#endif
                 device_.check_removed(hr, "Present");
                 if (FAILED(hr) && hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET)
                     pending_resize_ = true;
             }
 
             bool resize(uint32_t w, uint32_t h) override {
+                device_.submissions().flush();
                 if (w == 0 || h == 0) {
                     width_ = w;
                     height_ = h;

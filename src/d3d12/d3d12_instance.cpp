@@ -248,6 +248,7 @@ namespace conduit::d3d12 {
         if (!device_)
             return;
         wait_idle();
+        submissions_.stop();
         retire_.flush_all();
     }
 

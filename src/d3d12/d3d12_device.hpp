@@ -1,6 +1,7 @@
 #pragma once
 #include <conduit/device.hpp>
 #include "d3d12/mip_views.hpp"
+#include "common/submit_thread.hpp"
 #include "common/command_state.hpp"
 #include "common/binding_lookup.hpp"
 #include "common/counters.hpp"
@@ -80,8 +81,7 @@ namespace conduit::d3d12 {
             if (handles.empty() || !increment_ || handles.front().ptr < cpu_start_.ptr)
                 return false;
             const auto offset = handles.front().ptr - cpu_start_.ptr;
-            if (offset % increment_ || handles.size() > capacity_ ||
-                offset / increment_ > capacity_ - handles.size())
+            if (offset % increment_ || handles.size() > capacity_ || offset / increment_ > capacity_ - handles.size())
                 return false;
             for (size_t i = 1; i < handles.size(); ++i)
                 if (handles[i].ptr != handles.front().ptr + i * increment_)
@@ -500,6 +500,7 @@ namespace conduit::d3d12 {
 
         command_list* acquire_command_list(queue_type queue) override;
         void submit(queue_type queue, const submit_desc& desc) override;
+        bool set_submit_thread(bool enabled) override;
         std::unique_ptr<conduit::swapchain> create_swapchain(const swapchain_desc& desc) override;
 
         std::optional<bool> next_frame_ready() override;
@@ -533,6 +534,7 @@ namespace conduit::d3d12 {
         instance_state& instance_info() const { return *inst_; }
         queue_info& direct_queue() { return queues_[0]; }
         uint32_t frames_in_flight() const { return options_.frames_in_flight; }
+        detail::submit_thread& submissions() { return submissions_; }
 
     private:
         // Destroy after all dependent command queues and device references.
@@ -656,6 +658,7 @@ namespace conduit::d3d12 {
         // Lower bounds proved on the frame thread for this device's monotonic queues.
         queue_serials frame_completed_{};
         winrt::com_ptr<ID3D12InfoQueue> info_queue_;
+        detail::submit_thread submissions_;
     };
 
     std::unique_ptr<conduit::swapchain> make_swapchain(device& device, const swapchain_desc& desc);
