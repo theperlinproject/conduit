@@ -209,6 +209,21 @@ class Variants(unittest.TestCase):
             self.assertNotEqual(before, output.read_bytes())
             self.assertEqual(len(list(cache.iterdir())), 10)
 
+    def test_interpolation_needs_a_location(self):
+        varying = b"""struct input_0 {
+    @location(4) @interpolate(flat) tile_0 : f32,
+    @location(5)
+    @interpolate(flat)  quad_0 : u32,
+};
+struct plain_0 {
+    @align(16) uv_0 : vec2<f32>,
+    @interpolate(flat)  tile_5 : f32,
+};"""
+        repaired = packer.repair_wgsl(varying).decode()
+        self.assertEqual(repaired.count("@interpolate"), 2)
+        self.assertIn("    tile_5 : f32,", repaired)
+        self.assertIn("@location(4) @interpolate(flat) tile_0 : f32,", repaired)
+
     def test_invalid_cli(self):
         for value in ("a:b:c", "a:b:c:bogus", "a:b:BAD-D:spirv"):
             with self.assertRaises(Exception): packer.parse_variant(value)

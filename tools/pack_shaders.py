@@ -92,6 +92,16 @@ def atomic_write(path, data):
             temp.unlink()
 
 
+STRAY_INTERPOLATION = re.compile(r'(@location\(\d+\)\s*)?@interpolate\([^)]*\)[ \t]*(?=\w+\s*:)')
+
+
+def repair_wgsl(data):
+    """Slang keeps @interpolate on varyings that a function takes as a plain struct, where it drops the
+    @location. Browsers refuse such a module."""
+    text = data.decode('utf-8')
+    return STRAY_INTERPOLATION.sub(lambda found: found[0] if found[1] else '', text).encode('utf-8')
+
+
 class Packer:
     def __init__(self, slangc, dirs, cache, env):
         self.slangc = slangc
@@ -105,7 +115,8 @@ class Packer:
     def compile(self, program, stage, target, define=""):
         stage_id, entry = STAGES[stage]
         target_id, slang_target, extra = TARGETS[target]
-        key = self.snapshot.fingerprint(program, f'{self.version}|{stage}|{target}|{extra}' + (f'|{define}' if define else ''))
+        repaired = '|repaired' if slang_target == 'wgsl' else ''
+        key = self.snapshot.fingerprint(program, f'{self.version}|{stage}|{target}|{extra}{repaired}' + (f'|{define}' if define else ''))
         cached = self.cache / key if self.cache else None
         if cached and cached.exists():
             return cached.read_bytes()
@@ -126,6 +137,8 @@ class Packer:
         if stage == 'compute' and slang_target == 'metal':
             size = self.reflect(program, stage, define)['entryPoints'][0]['threadGroupSize']
             data = f'// conduit:threads {size[0]} {size[1]} {size[2]}\n'.encode() + data
+        if slang_target == 'wgsl':
+            data = repair_wgsl(data)
         if cached:
             atomic_write(cached, data)
         return data
