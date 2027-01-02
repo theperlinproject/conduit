@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <exception>
 #include <cstring>
 
 namespace conduit {
@@ -263,7 +264,7 @@ static void test_per_frame_groups() {
     CHECK(dev->stats().live_bind_groups == baseline - 1);
 }
 
-int main() {
+int main() try {
     {
         auto dev = make_device();
         const auto before = dev->frame_number();
@@ -288,4 +289,9 @@ int main() {
     }
     std::puts("null_selftest ok");
     return 0;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "null_selftest: %s\n", error.what());
+    return 1;
+} catch (...) {
+    return 1;
 }

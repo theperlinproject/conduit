@@ -335,10 +335,10 @@ namespace conduit {
             const auto signal = fence_op{timelines[lane(first.queue)].fence, signal_values_[end - 1]};
             auto lists = first.lists;
             if (ordered) {
-                const auto firstList = cursor;
+                const auto first_list = cursor;
                 for (size_t k = i; k < end; ++k)
                     cursor += nodes[k].lists.size();
-                lists = std::span<command_list* const>(command_scratch_).subspan(firstList, cursor - firstList);
+                lists = std::span<command_list* const>(command_scratch_).subspan(first_list, cursor - first_list);
             } else if (end != i + 1) {
                 command_scratch_.clear();
                 for (size_t k = i; k < end; ++k)

@@ -20,7 +20,7 @@ int main() {
         !stream_instances(dst, src, &record::data))
         return 1;
     for (size_t i = 0; i < src.size(); ++i)
-        if (std::memcmp(&src[i].data, dst.data() + i * sizeof(record::data), sizeof(record::data)))
+        if (std::memcmp(&src[i].data, dst.data() + i * sizeof(record::data), sizeof(record::data)) != 0)
             return 2;
     struct packed {
         uint32_t value;
@@ -28,7 +28,7 @@ int main() {
     const packed source[] = {{7}, {11}, {19}};
     std::array<std::byte, sizeof(source)> contiguous;
     if (!stream_instances(std::span(contiguous), std::span<const packed>(source), &packed::value) ||
-        std::memcmp(contiguous.data(), source, sizeof(source)))
+        std::memcmp(contiguous.data(), source, sizeof(source)) != 0)
         return 6;
     std::vector<uint8_t> pack;
     const auto put = [&](unsigned v, int n) {

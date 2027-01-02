@@ -121,7 +121,7 @@ namespace conduit {
                 }
             }
             programs_.push_back(std::move(info));
-            blobs_.push_back(std::move(list));
+            blobs_.push_back(list);
         }
         if (!r.ok)
             return fail("truncated shader pack index");
