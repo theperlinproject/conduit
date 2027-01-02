@@ -3,9 +3,7 @@
 
 #import <CoreGraphics/CoreGraphics.h>
 #include <cstdio>
-#if TARGET_OS_OSX
 #include "metal/metal_mailbox.hpp"
-#endif
 
 namespace conduit::metal {
     namespace {
@@ -16,9 +14,7 @@ namespace conduit::metal {
                   hdr_(desc.hdr) {}
 
             ~swapchain_impl() override {
-#if TARGET_OS_OSX
                 mailbox_.reset();
-#endif
                 device_.wait_idle();
                 drawable_ = nil;
                 if (handle_)
@@ -66,10 +62,8 @@ namespace conduit::metal {
                     return false;
                 const autorelease_scope pool;
                 id<MTLTexture> texture = nil;
-#if TARGET_OS_OSX
                 if (use_mailbox())
                     texture = mailbox_.acquire(layer_, device_.queue(), width_, height_, desc_.on_presented);
-#endif
                 if (!texture) {
                     drawable_ = [layer_ nextDrawable];
                     if (!drawable_)
@@ -85,30 +79,20 @@ namespace conduit::metal {
             void present() override {
                 const autorelease_scope pool;
                 if (drawable_) {
-#if TARGET_OS_OSX
                     drawable_mailbox::track(drawable_, desc_.on_presented);
-#endif
                     id<MTLCommandBuffer> cb = [device_.queue() commandBuffer];
-#if TARGET_OS_OSX
                     mailbox_.present(cb, drawable_);
-#else
-                    [cb presentDrawable:drawable_];
-#endif
                     // Graphics submission already fences frame resources.
                     device_.commit(cb, false);
                     drawable_ = nil;
                 }
                 device_.set_surface_texture(handle_, nil);
-#if TARGET_OS_OSX
                 if (use_mailbox())
                     mailbox_.submitted(layer_);
-#endif
             }
 
             bool resize(uint32_t w, uint32_t h) override {
-#if TARGET_OS_OSX
                 mailbox_.reset();
-#endif
                 width_ = w;
                 height_ = h;
                 if (!w || !h)
@@ -121,8 +105,8 @@ namespace conduit::metal {
 
             void set_present_mode(present_mode mode) override {
                 present_mode_ = mode;
-#if TARGET_OS_OSX
                 mailbox_.reset();
+#if TARGET_OS_OSX
                 layer_.displaySyncEnabled = mode != present_mode::immediate;
 #endif
             }
@@ -135,12 +119,10 @@ namespace conduit::metal {
             bool is_hdr() const override { return hdr_; }
 
         private:
-#if TARGET_OS_OSX
             bool use_mailbox() const {
                 return desc_.async_acquire && desc_.allow_sampling && present_mode_ == present_mode::immediate;
             }
             drawable_mailbox mailbox_;
-#endif
             device& device_;
             swapchain_desc desc_;
             CAMetalLayer* layer_ = nil;
