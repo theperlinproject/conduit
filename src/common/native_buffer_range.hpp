@@ -30,7 +30,7 @@ namespace conduit::detail {
     }
 
     constexpr bool valid_dispatch_arguments(const buffer_desc& desc, uint64_t offset) noexcept {
-        constexpr uint64_t bytes = 3 * sizeof(uint32_t);
+        constexpr uint64_t bytes = sizeof(dispatch_indirect_command);
         return has(desc.usage, buffer_usage::indirect) && offset % 4 == 0 && offset <= desc.size &&
                desc.size - offset >= bytes;
     }

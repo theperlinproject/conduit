@@ -84,6 +84,8 @@ static void test_storage_order(device& dev) {
     const auto image = dev.create_texture(td);
     const auto upload = make_buffer(dev, pitch, buffer_usage::copy_src, memory_class::upload, "storage input");
     const auto readback = make_buffer(dev, pitch, buffer_usage::copy_dst, memory_class::readback, "storage result");
+    const auto args = make_buffer(dev, 16, buffer_usage::indirect | buffer_usage::copy_dst,
+                                  memory_class::gpu_only, "dispatch arguments");
     const auto shader = make_shader(dev, "storage_order.cs.spv", shader_stage::compute);
     const bind_layout_entry slot{0, binding_type::storage_texture_rw, shader_stage::compute};
     const auto layout = dev.create_bind_layout({std::span(&slot, 1)});
@@ -96,8 +98,8 @@ static void test_storage_order(device& dev) {
     entry.texture.range.mip_count = 1;
     const auto group = dev.create_bind_group({layout, std::span(&entry, 1)});
     auto* input = reinterpret_cast<uint32_t*>(dev.map(upload));
-    CHECK(image && group && pipeline && input && readback);
-    if (image && group && pipeline && input && readback) {
+    CHECK(image && group && pipeline && input && readback && args);
+    if (image && group && pipeline && input && readback && args) {
         for (uint32_t i = 0; i < width; ++i)
             input[i] = i;
         dev.flush(upload, 0, pitch);
@@ -108,13 +110,20 @@ static void test_storage_order(device& dev) {
         copy.height = 1;
         list->barrier(texture_barrier{image, state::undefined, state::copy_dst});
         list->copy_buffer_to_texture(image, upload, std::span(&copy, 1));
+        list->barrier(buffer_barrier{args, state::undefined, state::copy_dst});
+        list->fill_buffer(args, 4, 4, width / 64);
+        list->fill_buffer(args, 8, 8, 1);
+        list->barrier(buffer_barrier{args, state::copy_dst, state::indirect_argument});
         list->set_pipeline(pipeline);
         list->barrier(texture_barrier{image, state::copy_dst, state::shader_write});
         list->set_bind_group(0, group, {});
         for (uint32_t i = 0; i < passes; ++i) {
             if (i)
                 list->barrier(texture_barrier{image, state::shader_write, state::shader_write});
-            list->dispatch(width / 64, 1, 1);
+            if (i & 1)
+                list->dispatch_indirect(args, 4);
+            else
+                list->dispatch(width / 64, 1, 1);
         }
         list->barrier(texture_barrier{image, state::shader_write, state::copy_src});
         list->copy_texture_to_buffer(readback, image, std::span(&copy, 1));
@@ -130,6 +139,7 @@ static void test_storage_order(device& dev) {
             CHECK(result[i] == expected);
         }
     }
+    dev.destroy(args);
     dev.destroy(group);
     dev.destroy(pipeline);
     dev.destroy(pipeline_layout);

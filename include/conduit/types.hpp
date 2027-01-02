@@ -594,6 +594,8 @@ namespace conduit {
         uint32_t x, y, z;
     };
 
+    static_assert(sizeof(dispatch_indirect_command) == 12);
+
     struct query_set_desc {
         uint32_t count = 0;
         const char* name = nullptr;

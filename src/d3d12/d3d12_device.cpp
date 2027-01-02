@@ -1342,6 +1342,11 @@ namespace conduit::d3d12 {
     }
 
     ID3D12CommandSignature* device::signature(bool dispatch, uint32_t stride) {
+        if (dispatch) {
+            if (auto* cached = cached_dispatch_.load(std::memory_order_acquire))
+                return cached;
+            stride = 0;
+        }
         const uint64_t key = (dispatch ? 1ull << 32 : 0) | stride;
         std::lock_guard lock(signature_mutex_);
         auto it = signatures_.find(key);
@@ -1359,6 +1364,8 @@ namespace conduit::d3d12 {
             return nullptr;
         auto* raw = sig.get();
         signatures_.emplace(key, std::move(sig));
+        if (dispatch)
+            cached_dispatch_.store(raw, std::memory_order_release);
         return raw;
     }
 

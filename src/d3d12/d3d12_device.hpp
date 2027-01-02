@@ -602,6 +602,8 @@ namespace conduit::d3d12 {
         winrt::com_ptr<ID3DBlob> mip_vs_, mip_color_ps_, mip_depth_ps_;
         std::unordered_map<format, winrt::com_ptr<ID3D12PipelineState>> mip_pipelines_;
 
+        // The signatures map owns this immutable object until device teardown.
+        std::atomic<ID3D12CommandSignature*> cached_dispatch_{nullptr};
         std::mutex signature_mutex_;
         std::unordered_map<uint64_t, winrt::com_ptr<ID3D12CommandSignature>> signatures_;
 

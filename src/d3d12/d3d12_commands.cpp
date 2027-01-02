@@ -1124,7 +1124,7 @@ namespace conduit::d3d12 {
         buffer_rec* a = device_.buffers_.get(args);
         if (pipeline_pending_)
             return;
-        if (!a || !detail::valid_dispatch_arguments(a->desc, offset) || !have_pipeline_ || !pipeline_.compute ||
+        if (queue_ == queue_type::copy || !a || !detail::valid_dispatch_arguments(a->desc, offset) || !have_pipeline_ || !pipeline_.compute ||
             pipeline_.graph || in_rendering_) {
             fail("DispatchIndirect: invalid argument range or missing compute pipeline");
             return;

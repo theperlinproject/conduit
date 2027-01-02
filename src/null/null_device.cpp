@@ -956,7 +956,12 @@ namespace conduit {
             counters_.dispatches++;
         }
 
-        void null_command_list::dispatch_indirect(buffer_handle args, uint64_t) {
+        void null_command_list::dispatch_indirect(buffer_handle args, uint64_t offset) {
+            const auto* desc = device_.get_desc(args);
+            if (queue() == queue_type::copy || !desc || !detail::valid_dispatch_arguments(*desc, offset)) {
+                error("DispatchIndirect: invalid queue, buffer, offset or range");
+                return;
+            }
             dispatch(0, 0, 0);
             device_.validator().expect_buffer(args, state::indirect_argument, "DispatchIndirect args");
         }

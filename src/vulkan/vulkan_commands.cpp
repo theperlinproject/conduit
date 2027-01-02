@@ -1127,7 +1127,7 @@ namespace conduit::vk {
         if (pipeline_pending_)
             return;
         buffer_rec* a = device_.buffers_.get(args);
-        if (!a || !detail::valid_dispatch_arguments(a->desc, offset) || !have_pipeline_ || !pipeline_.compute ||
+        if (queue_ == queue_type::copy || !a || !detail::valid_dispatch_arguments(a->desc, offset) || !have_pipeline_ || !pipeline_.compute ||
             in_rendering_) {
             fail("DispatchIndirect: invalid argument buffer or compute pipeline");
             return;
